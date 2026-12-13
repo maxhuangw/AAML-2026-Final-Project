@@ -1,0 +1,129 @@
+# NPU 指令與資料格式（軟硬體合約）
+
+狀態：**草案 v1，2026/12/13，由硬體組員提出，等待軟體組員確認。** 確認後兩邊都照這份實作。任何修改都要先改這份文件。
+
+這份文件取代 [gemm-interface.md](gemm-interface.md) 中「正式 NPU 指令、對齊、packing……由兩人確認後再寫入 driver」那一段。數學定義仍然依照 gemm-interface.md 和 TFLM reference。
+
+## 1. 設計方向（依助教回覆）
+
+- AXI 寬度固定 32-bit，不能改，所以**瓶頸在搬資料，不在算力**。NPU 的目標是每個權重 byte 只讀一次，並在 NPU 內 requant，直接輸出 INT8。這樣寫回的資料量比 INT32 少 4 倍，CPU 也省下 requant 的時間。
+- 硬體自行加上 zero-point offset，軟體不需要做 `−zA·ΣB` 這類補償。
+- 允許在 Prepare 階段重排權重、預算 requant 表，但要寫進 README。
+- 允許自訂模型、kernel fusion、數學等價的跳過。這些由軟體決定，NPU 介面不受影響。
+- NPU 和 CPU 用同一個時脈。不能改 `build_SoC.tcl`、`.xdc`、AXI 設定、memory map。
+
+## 2. 指令編碼
+
+全部使用 CUSTOM-0（opcode `0x0B`），**funct7 = `0x40`**。funct7 不是 `0x40` 的指令，NPU 一律回傳 `BAD_OP`，不做任何動作。
+
+用法是 `cfu_raw_op(funct3, 0x40, rs1, rs2)`。CPU 會停住等 NPU 回覆，所以除了 `WAIT` 以外，每個指令都在幾個 cycle 內回傳。
+
+| funct3 | 名稱 | rs1 | rs2 | 回傳值 |
+|---|---|---|---|---|
+| 0 | `SET_SHAPE` | M | `(N << 16) \| K` | 0 |
+| 1 | `SET_A` | A 起始位址 | lda：A 每列的 byte 間距 | 0 |
+| 2 | `SET_B` | B 起始位址 | ldb：B 每列的 byte 間距 | 0 |
+| 3 | `SET_C` | C 起始位址 | ldc：C 每列的 byte 間距 | 0 |
+| 4 | `SET_OFFSET` | a_offset（= −zA，有號 32-bit） | b_offset（= −zB，有號 32-bit） | 0 |
+| 5 | `SET_QUANT` | requant 表位址 | `{act_max[31:24], act_min[23:16], flags[15:8], out_zp[7:0]}`，三個 8-bit 值都是有號數 | 0 |
+| 6 | `START` | mode：0 = INT32 原始累加；1 = INT8 requant | 未使用 | 0 表示已啟動，非 0 是錯誤碼，此時不會啟動 |
+| 7 | `WAIT` | 0 = 等到完成；1 = 只查詢狀態；2/3/4 = 讀效能計數器 | 未使用 | 見下方說明 |
+
+- 設定暫存器會**一直保留**到下一次覆寫。例如 BMM 的 8 個 head，每次只要重設 A/B/C 位址再 `START`。
+- `START` 送出後，NPU 就在背景工作，CPU 可以先做別的事。用 `WAIT(0)` 等待完成，它會回傳最終狀態。
+- `WAIT(1)` 不會等待：bit31 = 1 表示還在忙；bit31 = 0 時，低位元就是最終狀態。
+- `WAIT(2/3/4)` 回傳上一次執行花在**載入、計算、寫回**的 cycles，給 profiling 用。
+- NPU 忙碌中又收到 `SET_*` 或 `START`，會回傳 `BUSY`，而且不會改變任何設定。
+
+### 錯誤碼
+
+| 值 | 名稱 | 意義 |
+|---|---|---|
+| 0 | `OK` | 成功 |
+| 1 | `BUSY` | NPU 還在執行 |
+| 2 | `BAD_SHAPE` | M/N/K 是 0，或超過上限 |
+| 3 | `BAD_ALIGN` | 位址或 stride 沒有 4-byte 對齊 |
+| 4 | `BAD_OP` | funct7 錯誤，或 mode 不支援 |
+| 5 | `AXI_ERR` | RRESP 或 BRESP 不是 OKAY；C 的內容要丟棄 |
+
+## 3. 資料格式
+
+**A 和 B 都採「K 連續」排列**：每一列就是 K 個連續的 INT8。
+
+| 矩陣 | 邏輯形狀 | 位址 | 型別 |
+|---|---|---|---|
+| A | [M, K] | `A + m*lda + k` | int8 |
+| B | [N, K]（也就是 Bᵀ） | `B + n*ldb + k` | int8 |
+| C，mode 0 | [M, N] | `C + m*ldc + 4*n` | int32 |
+| C，mode 1 | [M, N] | `C + m*ldc + n` | int8 |
+
+- **對齊**：A、B、C、requant 表的位址，以及 lda、ldb、ldc，都必須是 4 的倍數。K、M、N 不需要是 4 的倍數，硬體會處理尾塊。
+- **上限**：1 ≤ M ≤ 128，1 ≤ N ≤ 4096，1 ≤ K ≤ 2048。
+- **範圍不可重疊**：C 不能和 A、B、requant 表重疊。從 `START` 到 `WAIT` 回傳 `OK` 之前，CPU 不能寫入 A/B/表格，也不能讀寫 C。
+
+### 和模型算子的對應
+
+| 算子 | A | B（[N,K]） | 軟體要做的事 |
+|---|---|---|---|
+| FC | 輸入 [125, K] | 權重 [N, K]，本來就是這個排列 | 不需要轉置。可以在 Prepare 預排權重（之後再討論 tile 順序） |
+| BMM Q×Kᵀ（adj_y=1） | Q 的單一 head [125, 64] | K 的單一 head [125, 64] | 不需要轉置。8 個 head 各呼叫一次 |
+| BMM P×V（adj_y=0） | P [125, 125] | Vᵀ [64, 125] | P 每列是 125 bytes，**沒有 4-byte 對齊**，要複製成 stride 128。V 要轉置成 [64,125]，並以 ldb=128 存放。TFLM reference 本來就會轉置 RHS，可以順便做 |
+
+v2 可以考慮讓硬體支援未對齊的 stride，或讓上游 kernel 直接輸出對齊的格式。
+
+## 4. 數學定義（要和 TFLM 逐位元一致）
+
+```
+acc[m][n] = Σ_k (A[m][k] + a_offset) * (B[n][k] + b_offset)     // int32
+```
+
+- **mode 0**：C = acc。bias、requant、output zp、clamp 都由 CPU 處理，沿用目前的 TFLM 路徑。
+- **mode 1**：每個元素依序計算：
+  ```
+  x = acc + bias[n]
+  x = MultiplyByQuantizedMultiplier(x, mult[n], shift[n])   // TFLM 的 double rounding 版本
+  x = x + out_zp
+  C = clamp(x, act_min, act_max)  → int8
+  ```
+  這必須和 `tflite-micro/tensorflow/lite/kernels/internal/common.h` 在**沒有定義** `TFLITE_SINGLE_ROUNDING` 時的行為逐位元相同。
+
+**requant 表**的每一項有 12 bytes：`{int32 bias, int32 mult, int32 shift}`，shift 沿用 TFLM 慣例（正數代表左移）。
+- `flags` 的 bit0 = 1：per-channel，表格有 N 項，用於 FC。
+- `flags` 的 bit0 = 0：per-tensor，只讀第 0 項，用於 BMM（bias 填 0）。
+
+表格在 Prepare 階段建好一次就好。
+
+## 5. Cache coherence
+
+**v1：由軟體處理。** cache line 是 32 bytes，driver 依下列步驟操作：
+
+1. `START` 之前：
+   - 對 A、B、requant 表範圍內的每一條 line 做 `cbo_clean`。.rodata 裡原封不動的權重不會是 dirty，可以跳過；在 Prepare 重排過的權重，只要在 Prepare 結束時 clean 一次。
+   - 對 C 範圍內的每一條 line 先 `cbo_clean`，再 `cbo_invalidate`。
+2. `WAIT` 回傳 `OK` 之後：再對 C 做一次 `cbo_invalidate`，然後才可以讀 C。
+
+**v2：改由硬體處理**，沿用 Lab 5 的 NpuCoherence，或新增 req/ack port，助教允許這樣做。到時候 driver 只要拿掉第 1、2 步，介面不變。
+
+## 6. 時程與分工
+
+| 版本 | 硬體提供 | 軟體提供 | 目標日期 |
+|---|---|---|---|
+| v1 | mode 0、硬體 offset、軟體 coherence | driver 函式（`npu_gemm.h`），讓 FC、BMM 都改用 NPU；P×V 的 repack 與轉置 | 12/16：五筆 golden 通過、timing 通過 |
+| v2 | mode 1（requant）、16×16 PE、double buffer | Prepare 建 requant 表、預排權重 | 12/19 |
+| v3 | 硬體 coherence、提高時脈 | 拿掉 CBO，做跳過優化（只算 [CLS] 列等） | 12/21 |
+
+**軟體模擬器**：硬體組員會在 `software_cfu_raw()` 加上 funct7=0x40 的軟體版本，行為和本文件完全一致。軟體組員在硬體完成前，可以先用 `USE_SOFTWARE_CFU := 1` 開發和驗證 driver。之後換上真正的硬體，driver 不需要修改。
+
+建議的 driver 介面，由軟體組員決定最後版本：
+
+```c
+int npu_gemm_start(const NpuGemmDesc* d);  // 送出 SET_* 和 START，回傳錯誤碼
+int npu_gemm_wait(void);                    // 送出 WAIT(0)，並做 C 的 invalidate
+```
+
+## 7. 待軟體組員確認
+
+1. P×V 的 repack（P 改成 stride 128、V 轉置）放在 BMM kernel 裡做，可以嗎？還是希望 v1 就由硬體支援未對齊？
+2. 模型的 FC 權重 scale 是 per-channel（512 或 2048 個）。請確認模板實際走的是 per-channel 的 multiplier/shift，requant 表才會對。
+3. mode 1 的公式是否和 FC、BMM 兩條 TFLM 路徑完全相同（包括 bias 型別和 clamp 範圍）？
+4. 你希望 driver 用同步介面，還是 start/wait 分開？分開的話，CPU 可以在 NPU 計算時先處理上一塊的資料。

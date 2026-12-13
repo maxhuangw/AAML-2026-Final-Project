@@ -25,7 +25,7 @@ make -s -C tools model-ops > docs/model-operators.tsv
 - 輸入為 signed INT8 的 A[M,K] 與 B[K,N]，有效 M/N/K 皆大於零。參考程式採連續 row-major 佈局。FC 濾波器在模型中為 [N,K]，BMM 的矩陣排列依其轉置選項而定。
 - 輸出為 signed INT32 的 C[M,N]。每個 C[m,n] 是所有有效 K 上 A[m,k] × B[k,n] 的總和，結果不帶 zero-point 補償、bias 或 requantization。
 - 硬體成功回報時，CPU 可以讀取完整 C。輸入資料和緩衝區在完成前保持有效。C 不與任一輸入重疊。失敗時丟棄 C，開發量測要能看出硬體失敗。
-- 正式 NPU 指令、對齊、packing、byte order、stride、尺寸上限、尾塊和回傳碼由兩人確認後再寫入 driver。CPU reference 的回傳列舉是參考程式的狀態。
+- 正式 NPU 指令、對齊、packing、stride、尺寸上限、尾塊和回傳碼見 [NPU 指令與資料格式](npu-isa.md)。CPU reference 的回傳列舉是參考程式的狀態。
 
 共用的手算向量為 M=2、N=2、K=3。輸入 A 為 `[[1,-2,3],[0,4,-1]]`，B 為 `[[2,1],[-1,3],[4,-2]]`，預期 C 為 `[[16,-11],[-8,14]]`。硬體驗證時另覆蓋 M=1、M=125、K=125 與 K=2048。
 

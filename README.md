@@ -6,6 +6,7 @@
 
 - [兩人分工、時程與驗收（PDF）](docs/project-plan.pdf)
 - [GEMM 介面與整合順序](docs/gemm-interface.md)
+- [NPU 指令與資料格式（軟硬體合約）](docs/npu-isa.md)
 - [預設模型的算子與量化參數](docs/model-operators.tsv)
 
 從 repo 根目錄執行下列指令。主機工具使用模板內附的 FlatBuffers 和 TFLite schema，只需標準 C++ 編譯器。
