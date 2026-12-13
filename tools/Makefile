@@ -7,8 +7,11 @@ PROJECT := ../Platform/sw/project
 .DEFAULT_GOAL := check
 .PHONY: check model-ops
 
-check: $(BUILD_DIR)/gemm_reference_check
-	"$<"
+APP := ../Platform/sw/app
+
+check: $(BUILD_DIR)/gemm_reference_check $(BUILD_DIR)/npu_emulator_check
+	"$(BUILD_DIR)/gemm_reference_check"
+	"$(BUILD_DIR)/npu_emulator_check"
 
 model-ops: $(BUILD_DIR)/inspect_model_ops
 	@"$<" "$(MODEL)"
@@ -21,3 +24,6 @@ $(BUILD_DIR)/gemm_reference_check: gemm_reference_check.cc $(PROJECT)/gemm_refer
 
 $(BUILD_DIR)/inspect_model_ops: inspect_model_ops.cc $(TFLM)/tensorflow/lite/schema/schema_generated.h | $(BUILD_DIR)
 	@$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++11 -I$(TFLM) -isystem $(TFLM)/third_party/flatbuffers/include $< -o "$@"
+
+$(BUILD_DIR)/npu_emulator_check: npu_emulator_check.cc $(PROJECT)/npu_emulator.cc $(PROJECT)/npu_emulator.h $(PROJECT)/npu_isa.h $(PROJECT)/gemm_reference.cc $(APP)/software_cfu.cc | $(BUILD_DIR)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++17 -I$(PROJECT) -I$(APP) -isystem $(TFLM) -isystem $(TFLM)/third_party/gemmlowp -isystem $(TFLM)/third_party/flatbuffers/include $(filter %.cc,$^) -o "$@"

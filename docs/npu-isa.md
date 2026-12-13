@@ -24,13 +24,14 @@
 | 1 | `SET_A` | A 起始位址 | lda：A 每列的 byte 間距 | 0 |
 | 2 | `SET_B` | B 起始位址 | ldb：B 每列的 byte 間距 | 0 |
 | 3 | `SET_C` | C 起始位址 | ldc：C 每列的 byte 間距 | 0 |
-| 4 | `SET_OFFSET` | a_offset（= −zA，有號 32-bit） | b_offset（= −zB，有號 32-bit） | 0 |
+| 4 | `SET_OFFSET` | a_offset（= −zA，有號，範圍 [−128, 128]） | b_offset（= −zB，範圍同左） | 0；超出範圍時回傳 `BAD_ARG`，原本的值不變 |
 | 5 | `SET_QUANT` | requant 表位址 | `{act_max[31:24], act_min[23:16], flags[15:8], out_zp[7:0]}`，三個 8-bit 值都是有號數 | 0 |
 | 6 | `START` | mode：0 = INT32 原始累加；1 = INT8 requant | 未使用 | 0 表示已啟動，非 0 是錯誤碼，此時不會啟動 |
 | 7 | `WAIT` | 0 = 等到完成；1 = 只查詢狀態；2/3/4 = 讀效能計數器 | 未使用 | 見下方說明 |
 
-- 設定暫存器會**一直保留**到下一次覆寫。例如 BMM 的 8 個 head，每次只要重設 A/B/C 位址再 `START`。
+- 設定暫存器 reset 後全為 0，之後會**一直保留**到下一次覆寫。例如 BMM 的 8 個 head，每次只要重設 A/B/C 位址再 `START`。
 - `START` 送出後，NPU 就在背景工作，CPU 可以先做別的事。用 `WAIT(0)` 等待完成，它會回傳最終狀態。
+- `START` 被拒絕時，後續的 `WAIT(0/1)` 會回傳同一個錯誤碼。
 - `WAIT(1)` 不會等待：bit31 = 1 表示還在忙；bit31 = 0 時，低位元就是最終狀態。
 - `WAIT(2/3/4)` 回傳上一次執行花在**載入、計算、寫回**的 cycles，給 profiling 用。
 - NPU 忙碌中又收到 `SET_*` 或 `START`，會回傳 `BUSY`，而且不會改變任何設定。
@@ -45,6 +46,7 @@
 | 3 | `BAD_ALIGN` | 位址或 stride 沒有 4-byte 對齊 |
 | 4 | `BAD_OP` | funct7 錯誤，或 mode 不支援 |
 | 5 | `AXI_ERR` | RRESP 或 BRESP 不是 OKAY；C 的內容要丟棄 |
+| 6 | `BAD_ARG` | offset 超出範圍；stride 小於一列的長度；mode 1 的 requant 參數不合法 |
 
 ## 3. 資料格式
 
@@ -59,6 +61,7 @@
 
 - **對齊**：A、B、C、requant 表的位址，以及 lda、ldb、ldc，都必須是 4 的倍數。K、M、N 不需要是 4 的倍數，硬體會處理尾塊。
 - **上限**：1 ≤ M ≤ 128，1 ≤ N ≤ 4096，1 ≤ K ≤ 2048。
+- **stride 下限**：lda ≥ K，ldb ≥ K，ldc ≥ N×4（mode 0）或 N（mode 1），否則回傳 `BAD_ARG`。列與列之間的空白 bytes 不會被寫入。
 - **範圍不可重疊**：C 不能和 A、B、requant 表重疊。從 `START` 到 `WAIT` 回傳 `OK` 之前，CPU 不能寫入 A/B/表格，也不能讀寫 C。
 
 ### 和模型算子的對應
@@ -68,6 +71,11 @@
 | FC | 輸入 [125, K] | 權重 [N, K]，本來就是這個排列 | 不需要轉置。可以在 Prepare 預排權重（之後再討論 tile 順序） |
 | BMM Q×Kᵀ（adj_y=1） | Q 的單一 head [125, 64] | K 的單一 head [125, 64] | 不需要轉置。8 個 head 各呼叫一次 |
 | BMM P×V（adj_y=0） | P [125, 125] | Vᵀ [64, 125] | P 每列是 125 bytes，**沒有 4-byte 對齊**，要複製成 stride 128。V 要轉置成 [64,125]，並以 ldb=128 存放。TFLM reference 本來就會轉置 RHS，可以順便做 |
+
+**和 TFLM BMM reference 的對應（已用主機測試驗證）：** `reference_ops::BatchMatMul` 內部的 lhs 存成 [rows,K]，rhs 存成 [cols,K]，輸出存成 [cols,rows]。對應到 NPU 是：
+- A = 它的 rhs，B = 它的 lhs
+- M = cols，N = rows，ldc = rows
+- a_offset = `params.input_offset`，b_offset = `params.weights_offset`
 
 v2 可以考慮讓硬體支援未對齊的 stride，或讓上游 kernel 直接輸出對齊的格式。
 
@@ -85,7 +93,9 @@ acc[m][n] = Σ_k (A[m][k] + a_offset) * (B[n][k] + b_offset)     // int32
   x = x + out_zp
   C = clamp(x, act_min, act_max)  → int8
   ```
-  這必須和 `tflite-micro/tensorflow/lite/kernels/internal/common.h` 在**沒有定義** `TFLITE_SINGLE_ROUNDING` 時的行為逐位元相同。
+  這必須和 `tflite-micro/tensorflow/lite/kernels/internal/common.h` 在**沒有定義** `TFLITE_SINGLE_ROUNDING` 時的行為逐位元相同。RTL 請照 `npu_requant_multiply()`（[npu_emulator.cc](../Platform/sw/project/npu_emulator.cc)）的整數步驟實作。
+
+requant 參數限制：mult ≥ 0，shift 在 [−31, 30]，act_min ≤ act_max。模擬器會檢查這些限制並回傳 `BAD_ARG`，好抓出 driver 的錯誤；硬體不一定會檢查。
 
 **requant 表**的每一項有 12 bytes：`{int32 bias, int32 mult, int32 shift}`，shift 沿用 TFLM 慣例（正數代表左移）。
 - `flags` 的 bit0 = 1：per-channel，表格有 N 項，用於 FC。
@@ -112,7 +122,12 @@ acc[m][n] = Σ_k (A[m][k] + a_offset) * (B[n][k] + b_offset)     // int32
 | v2 | mode 1（requant）、16×16 PE、double buffer | Prepare 建 requant 表、預排權重 | 12/19 |
 | v3 | 硬體 coherence、提高時脈 | 拿掉 CBO，做跳過優化（只算 [CLS] 列等） | 12/21 |
 
-**軟體模擬器**：硬體組員會在 `software_cfu_raw()` 加上 funct7=0x40 的軟體版本，行為和本文件完全一致。軟體組員在硬體完成前，可以先用 `USE_SOFTWARE_CFU := 1` 開發和驗證 driver。之後換上真正的硬體，driver 不需要修改。
+**軟體模擬器（已完成）**：
+- 指令常數在 [npu_isa.h](../Platform/sw/project/npu_isa.h)，driver 請 include 這個檔案，不要自己再定義一份。
+- 模擬器在 [npu_emulator.cc](../Platform/sw/project/npu_emulator.cc)。`software_cfu_raw()` 收到 funct7=0x40 時會交給它處理。
+- 在 `project.mk` 設定 `USE_SOFTWARE_CFU := 1`，driver 就會跑在模擬器上；改回 0 就會用真的 NPU，driver 不需要修改。
+- 模擬器沒有 cycle 模型：`START` 當下就算完，`WAIT(2/3/4)` 回傳 0。
+- `make -C tools check` 會用 TFLM 自己的 `FullyConnectedPerChannel`、`BatchMatMul`、`MultiplyByQuantizedMultiplier` 當 golden 驗證模擬器，CI 每次 push 都會跑。
 
 建議的 driver 介面，由軟體組員決定最後版本：
 

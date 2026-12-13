@@ -1,7 +1,13 @@
 #include "software_cfu.h"
 
+#include "npu_emulator.h"
+#include "npu_isa.h"
+
 uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1,
                           CfuWord rs2) {
+  if (funct7 == NPU_FUNCT7) {
+    return npu_emulator_op(funct3, rs1, rs2);
+  }
   switch (funct3) {
     case CFU_FUNCT3_COMPUTE:
       return (uint32_t)rs1 + (uint32_t)rs2 + funct7;
