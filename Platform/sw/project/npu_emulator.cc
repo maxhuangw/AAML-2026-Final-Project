@@ -60,9 +60,10 @@ uint32_t Start(uint32_t mode) {
 
   const NpuQuantEntry* table = (const NpuQuantEntry*)regs.quant;
   const bool per_channel = (regs.quant_flags & NPU_QUANT_PER_CHANNEL) != 0;
+  const bool per_row = per_channel && (regs.quant_flags & NPU_QUANT_PER_ROW) != 0;
   if (requant) {
     if (regs.act_min > regs.act_max) return NPU_BAD_ARG;
-    const uint32_t entries = per_channel ? regs.n : 1u;
+    const uint32_t entries = per_row ? regs.m : per_channel ? regs.n : 1u;
     for (uint32_t i = 0; i < entries; ++i) {
       if (!QuantEntryValid(table[i])) return NPU_BAD_ARG;
     }
@@ -83,7 +84,7 @@ uint32_t Start(uint32_t mode) {
         ((int32_t*)c_row)[n] = acc;
         continue;
       }
-      const NpuQuantEntry& q = table[per_channel ? n : 0];
+      const NpuQuantEntry& q = table[per_row ? m : per_channel ? n : 0];
       int32_t x = acc + q.bias;
       x = npu_requant_multiply(x, q.multiplier, q.shift);
       x += regs.out_zp;

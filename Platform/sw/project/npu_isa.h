@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #define NPU_FUNCT7 0x40u
+// funct7 0x41..0x4F are reserved for future NPU instruction groups.
 
 // funct3 values.
 #define NPU_SET_SHAPE 0u   // rs1 = M, rs2 = (N << 16) | K
@@ -46,7 +47,8 @@
 #define NPU_MAX_OFFSET 128
 
 // SET_QUANT flags.
-#define NPU_QUANT_PER_CHANNEL 0x01u
+#define NPU_QUANT_PER_CHANNEL 0x01u  // table has one entry per channel
+#define NPU_QUANT_PER_ROW 0x02u      // with PER_CHANNEL: index by m (M entries), not n
 
 #define NPU_QUANT_WORD(out_zp, flags, act_min, act_max)                  \
   ((((uint32_t)(uint8_t)(int8_t)(act_max)) << 24) |                      \

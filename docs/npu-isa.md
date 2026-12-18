@@ -1,6 +1,6 @@
 # NPU 指令與資料格式（軟硬體合約）
 
-狀態：**草案 v1，2026/12/13，由硬體組員提出，等待軟體組員確認。** 確認後兩邊都照這份實作。任何修改都要先改這份文件。
+狀態：**草案 v2，2026/12/19（v1 為 12/13），由硬體組員提出，等待軟體組員確認。** v2 以拚延遲排名為目標修訂，改動見第 8 節。 確認後兩邊都照這份實作。任何修改都要先改這份文件。
 
 這份文件取代 [gemm-interface.md](gemm-interface.md) 中「正式 NPU 指令、對齊、packing……由兩人確認後再寫入 driver」那一段。數學定義仍然依照 gemm-interface.md 和 TFLM reference。
 
@@ -11,10 +11,14 @@
 - 允許在 Prepare 階段重排權重、預算 requant 表，但要寫進 README。
 - 允許自訂模型、kernel fusion、數學等價的跳過。這些由軟體決定，NPU 介面不受影響。
 - NPU 和 CPU 用同一個時脈。不能改 `build_SoC.tcl`、`.xdc`、AXI 設定、memory map。
+- **要拚排名，mode 1（NPU 內 requant）是主要路徑。** 粗估 CPU 做 requant 需要 2–3 億 cycles，比 NPU 計算本身還多。mode 0 只留給除錯和比對。
+- **coherence 不是瓶頸**（每筆推論估計 < 1M cycles），所以用最簡單、最不會出錯的做法，見第 5 節。
 
 ## 2. 指令編碼
 
 全部使用 CUSTOM-0（opcode `0x0B`），**funct7 = `0x40`**。funct7 不是 `0x40` 的指令，NPU 一律回傳 `BAD_OP`，不做任何動作。
+
+funct3 只有 8 個值，0x40 底下已經全部用完。**funct7 `0x41`–`0x4F` 保留給之後新增的指令群組**，例如 softmax 或 element-wise 加速。目前不新增，等 v1 上板量測過 CPU 端的耗時再決定。
 
 用法是 `cfu_raw_op(funct3, 0x40, rs1, rs2)`。CPU 會停住等 NPU 回覆，所以除了 `WAIT` 以外，每個指令都在幾個 cycle 內回傳。
 
@@ -70,14 +74,15 @@
 |---|---|---|---|
 | FC | 輸入 [125, K] | 權重 [N, K]，本來就是這個排列 | 不需要轉置。可以在 Prepare 預排權重（之後再討論 tile 順序） |
 | BMM Q×Kᵀ（adj_y=1） | Q 的單一 head [125, 64] | K 的單一 head [125, 64] | 不需要轉置。8 個 head 各呼叫一次 |
-| BMM P×V（adj_y=0） | P [125, 125] | Vᵀ [64, 125] | P 每列是 125 bytes，**沒有 4-byte 對齊**，要複製成 stride 128。V 要轉置成 [64,125]，並以 ldb=128 存放。TFLM reference 本來就會轉置 RHS，可以順便做 |
+| BMM P×V（adj_y=0） | P [125, 125] | Vᵀ [64, 125] | P 每列是 125 bytes，**沒有 4-byte 對齊**，要用 stride 128 存放。V 要轉置成 [64,125]，並以 ldb=128 存放。兩者的建議做法見下方 |
+| **V 的 FC，直接輸出 Vᵀ** | 權重 Wv [512, 512]，分 4 次，每次 M=128 列 | 輸入 X [125, 512] | 設 `PER_CHANNEL \| PER_ROW`，ldc=128。輸出直接是 Vᵀ [512, 125]（每個 head 是連續的 64 列），**完全不需要 CPU 轉置**。已用主機測試驗證 |
 
 **和 TFLM BMM reference 的對應（已用主機測試驗證）：** `reference_ops::BatchMatMul` 內部的 lhs 存成 [rows,K]，rhs 存成 [cols,K]，輸出存成 [cols,rows]。對應到 NPU 是：
 - A = 它的 rhs，B = 它的 lhs
 - M = cols，N = rows，ldc = rows
 - a_offset = `params.input_offset`，b_offset = `params.weights_offset`
 
-v2 可以考慮讓硬體支援未對齊的 stride，或讓上游 kernel 直接輸出對齊的格式。
+**P 的 stride 128**：建議讓 softmax kernel 直接把輸出寫成每列 128 bytes，就不用另外複製。
 
 ## 4. 數學定義（要和 TFLM 逐位元一致）
 
@@ -100,27 +105,35 @@ requant 參數限制：mult ≥ 0，shift 在 [−31, 30]，act_min ≤ act_max�
 **requant 表**的每一項有 12 bytes：`{int32 bias, int32 mult, int32 shift}`，shift 沿用 TFLM 慣例（正數代表左移）。
 - `flags` 的 bit0 = 1：per-channel，表格有 N 項，用於 FC。
 - `flags` 的 bit0 = 0：per-tensor，只讀第 0 項，用於 BMM（bias 填 0）。
+- `flags` 的 bit1 = 1（要和 bit0 一起設）：**per-row**，表格有 M 項，第 m 列用第 m 項。用於上面的「V 的 FC 輸出 Vᵀ」：A 是權重，所以 channel 在 M 方向。
 
 表格在 Prepare 階段建好一次就好。
 
-## 5. Cache coherence
+## 5. Cache coherence：留在 CPU，但改用整個 cache 一次寫回
 
-**v1：由軟體處理。** cache line 是 32 bytes，driver 依下列步驟操作：
+**結論：v2 不把 coherence 搬進 NPU。** CPU 裡已經有現成的硬體可以用：`fence.i` 會讓 D-cache（512 sets × 2 ways，32 KB）用硬體逐一掃描，把所有 dirty line 寫回 DDR（`MEM.v` 的 `dcache_clean_all_o` → `dcache_pro.v` 的 `CL_SCAN` 狀態）。driver 依下列步驟操作：
 
-1. `START` 之前：
-   - 對 A、B、requant 表範圍內的每一條 line 做 `cbo_clean`。.rodata 裡原封不動的權重不會是 dirty，可以跳過；在 Prepare 重排過的權重，只要在 Prepare 結束時 clean 一次。
-   - 對 C 範圍內的每一條 line 先 `cbo_clean`，再 `cbo_invalidate`。
-2. `WAIT` 回傳 `OK` 之後：再對 C 做一次 `cbo_invalidate`，然後才可以讀 C。
+1. `START` 之前：執行**一次 `fence.i`**。A、B、requant 表、C 裡任何 dirty 的資料都會寫回 DDR，之後 cache 裡只剩 clean line。一次大約 512 cycles 加上實際的 dirty 寫回，不再需要逐條 `cbo_clean`。
+2. `START` 到 `WAIT` 回傳之間：CPU **不能讀寫 C**，也不能寫 A、B、表格。其他記憶體可以照常使用，所以 CPU 可以利用這段時間做別的事。
+3. `WAIT` 回傳 `OK` 之後：對 C 的範圍逐條 `cbo_invalidate`，丟掉 cache 裡舊的 clean line，然後才可以讀 C。mode 1 輸出 INT8，條數比 INT32 少 4 倍。
 
-**v2：改由硬體處理**，沿用 Lab 5 的 NpuCoherence，或新增 req/ack port，助教允許這樣做。到時候 driver 只要拿掉第 1、2 步，介面不變。
+**為什麼不搬進 NPU**：
+- 估計每筆推論的 coherence 成本 < 1M cycles，而 requant 是 2–3 億，coherence 不是瓶頸。
+- Lab 5 的 NpuCoherence 會在 DMA 期間讓 CPU 一直停住，CPU 就沒辦法和 NPU 同時工作，反而更慢。
+- 讓 NPU 寫入時自動 invalidate D-cache，需要修改 CPU 的 cache RTL。只剩 5 天，風險太高。
+
+**上板前要先驗證**：寫一個小測試，CPU 寫入 A → `fence.i` → NPU 讀取，確認 NPU 讀到的是新資料。另外要確認工具鏈能組譯 `fence.i`（rv32im 加上 GCC 10 應該可以）。
 
 ## 6. 時程與分工
 
-| 版本 | 硬體提供 | 軟體提供 | 目標日期 |
-|---|---|---|---|
-| v1 | mode 0、硬體 offset、軟體 coherence | driver 函式（`npu_gemm.h`），讓 FC、BMM 都改用 NPU；P×V 的 repack 與轉置 | 12/16：五筆 golden 通過、timing 通過 |
-| v2 | mode 1（requant）、16×16 PE、double buffer | Prepare 建 requant 表、預排權重 | 12/19 |
-| v3 | 硬體 coherence、提高時脈 | 拿掉 CBO，做跳過優化（只算 [CLS] 列等） | 12/21 |
+| 日期 | 硬體 | 軟體 |
+|---|---|---|
+| 12/20 | NPU.v mode 0 通過模擬並上板，一個 FC 比對正確 | driver（`fence.i` + START/WAIT + invalidate C）；FC、BMM 都接上 NPU，先在模擬器上通過 golden |
+| 12/21 | **mode 1（requant）**、per-row flag；通過模擬並上板 | 改用 mode 1：Prepare 建 requant 表；V 的 FC 直接輸出 Vᵀ；softmax 輸出 stride 128 |
+| 12/22 | 五筆 golden 通過、timing 通過 → **打 tag 凍結** | 量測 Invoke() 和各算子的 cycles，找出 CPU 端剩下的瓶頸 |
+| 12/23 | 時序有餘裕才拉高時脈（5 MHz 一步） | [CLS] 跳過等優化，每項都要重跑 golden；乾淨 checkout 重跑 |
+
+mode 1 在 12/22 前不穩定的話，就用 mode 0 的版本交件。mode 0 已經足夠通過 BASIC。
 
 **軟體模擬器（已完成）**：
 - 指令常數在 [npu_isa.h](../Platform/sw/project/npu_isa.h)，driver 請 include 這個檔案，不要自己再定義一份。
@@ -133,7 +146,8 @@ requant 參數限制：mult ≥ 0，shift 在 [−31, 30]，act_min ≤ act_max�
 
 ```c
 int npu_gemm_start(const NpuGemmDesc* d);  // 送出 SET_* 和 START，回傳錯誤碼
-int npu_gemm_wait(void);                    // 送出 WAIT(0)，並做 C 的 invalidate
+int npu_gemm_wait(void);                    // 送出 WAIT(0)，並對 C 做 cbo_invalidate
+// npu_gemm_start() 開頭先執行 fence.i
 ```
 
 ## 7. 待軟體組員確認
@@ -142,3 +156,11 @@ int npu_gemm_wait(void);                    // 送出 WAIT(0)，並做 C 的 inv
 2. 模型的 FC 權重 scale 是 per-channel（512 或 2048 個）。請確認模板實際走的是 per-channel 的 multiplier/shift，requant 表才會對。
 3. mode 1 的公式是否和 FC、BMM 兩條 TFLM 路徑完全相同（包括 bias 型別和 clamp 範圍）？
 4. 你希望 driver 用同步介面，還是 start/wait 分開？分開的話，CPU 可以在 NPU 計算時先處理上一塊的資料。
+
+## 8. v2 修改摘要（2026/12/19）
+
+1. mode 1 改為主要路徑，mode 0 只用來除錯。
+2. 新增 `SET_QUANT` flags bit1 `PER_ROW`，讓 V 的 FC 直接輸出 Vᵀ，省掉 CPU 轉置。
+3. coherence 改成「START 前執行一次 `fence.i`，WAIT 後 invalidate C」，不再逐條 `cbo_clean`。
+4. 保留 funct7 `0x41`–`0x4F` 給之後的指令群組，目前不新增指令。
+5. 時程改成 12/22 凍結。

@@ -184,6 +184,50 @@ void CheckFullyConnected(int m, int n, int k) {
 
 // BMM int8, one head, in TFLM reference layout: lhs [rows,K], rhs stored as
 // [cols,K], output stored as [cols,rows]. NPU: A = rhs, B = lhs, C ldc = rows.
+// Transposed FC (for V): NPU A = filter [N,K] as M rows, B = input [T,K],
+// per-row quant. C[n][t] must equal TFLM's FC output transposed.
+void CheckFullyConnectedTransposed(int tokens, int n, int k) {
+  std::vector<int8_t> in((size_t)tokens * k), w((size_t)n * k);
+  Fill(in);
+  Fill(w);
+  std::vector<int32_t> bias(n), mult(n);
+  std::vector<int> shift(n);
+  std::vector<NpuQuantEntry> table(n);
+  for (int i = 0; i < n; ++i) {
+    table[i] = RandomQuant(true);
+    bias[i] = table[i].bias;
+    mult[i] = table[i].multiplier;
+    shift[i] = table[i].shift;
+  }
+  tflite::FullyConnectedParams p{};
+  p.input_offset = RandInt(-127, 128);
+  p.output_offset = RandInt(-128, 127);
+  p.quantized_activation_min = -128;
+  p.quantized_activation_max = 127;
+  std::vector<int8_t> want((size_t)tokens * n);
+  tflite::reference_integer_ops::FullyConnectedPerChannel(
+      p, mult.data(), shift.data(), Shape({tokens, k}), in.data(), Shape({n, k}), w.data(),
+      Shape({n}), bias.data(), Shape({tokens, n}), want.data());
+
+  const int lda = RoundUp4(k), ldc = RoundUp4(tokens);  // 125 tokens -> stride 128
+  auto wp = Pad(w.data(), n, k, lda), ip = Pad(in.data(), tokens, k, lda);
+  std::vector<int8_t> c((size_t)n * ldc, 0x33);
+  int bad = 0;
+  // M is limited to NPU_MAX_M, so split the output channels into row blocks.
+  for (int m0 = 0; m0 < n; m0 += (int)NPU_MAX_M) {
+    const int rows = n - m0 < (int)NPU_MAX_M ? n - m0 : (int)NPU_MAX_M;
+    const uint32_t s = Run({&wp[(size_t)m0 * lda], lda, ip.data(), lda, &c[(size_t)m0 * ldc], ldc,
+                            rows, tokens, k, 0, p.input_offset},
+                           NPU_MODE_REQUANT_I8, &table[m0],
+                           NPU_QUANT_WORD(p.output_offset,
+                                          NPU_QUANT_PER_CHANNEL | NPU_QUANT_PER_ROW, -128, 127));
+    EXPECT(s == NPU_OK, "FCᵀ status %u", s);
+  }
+  for (int j = 0; j < n; ++j)
+    for (int t = 0; t < tokens; ++t) bad += c[(size_t)j * ldc + t] != want[(size_t)t * n + j];
+  EXPECT(bad == 0, "FCᵀ tokens=%d N=%d K=%d: %d mismatches vs TFLM", tokens, n, k, bad);
+}
+
 void CheckBatchMatMul(int rows, int cols, int k) {
   std::vector<int8_t> lhs((size_t)rows * k), rhs((size_t)cols * k);
   Fill(lhs);
@@ -280,6 +324,7 @@ int main() {
   CheckFullyConnected(1, 2, 512);       // classifier
   CheckFullyConnected(125, 96, 512);    // projection (column subset)
   CheckFullyConnected(13, 40, 2048);    // FFN down
+  CheckFullyConnectedTransposed(125, 160, 512);  // V projection written as Vᵀ
   CheckBatchMatMul(125, 125, 64);       // Q x Kᵀ, one head
   CheckBatchMatMul(125, 64, 125);       // P x V, one head
   CheckErrors();

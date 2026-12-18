@@ -1,0 +1,64 @@
+# 最後衝刺方向（2026/12/19 – 12/24）
+
+我們的目標是**衝延遲排名**。介面細節見 [npu-isa.md](npu-isa.md) v2。
+
+## 原則：先保住 80 分，再衝 20 分
+
+- 分數 = BASIC × (80 + 排名分 + 報告)。排名分最多 20 分；BASIC 沒過就是 0 分。
+- **每做出一個「五筆 golden 通過 + timing slack ≥ 0」的版本，就打 git tag**（`v1-basic`、`v2-requant`……）。
+- 後面的優化只要讓 golden 或 timing 失敗，就退回上一個 tag，不在截止前硬修。
+- 12/22 晚上鎖定交件版本，12/23 只從乾淨的 checkout 重跑和準備簡報。
+
+## 時間會花在哪裡（粗估，待實測）
+
+| 部分 | NPU 做好之後 |
+|---|---|
+| FC + BMM 乘加（31.5 億 MAC） | 256 MAC/cycle 約 1200 萬 cycles；32-bit AXI 搬權重的下限約 600 萬 |
+| CPU requant | 留在 CPU 約 2–3 億 → 改用 mode 1（NPU 內 requant）後為 0 |
+| coherence | 每筆推論估計不到 100 萬（`fence.i` + invalidate C） |
+| **CPU 的其他算子**（softmax、LayerNorm、ADD、GELU…） | **不會被 NPU 加速，很可能是最大的瓶頸，數字未知** |
+
+## 第一件事：逐算子 profiling（軟體，今天）
+
+模板只印總 cycles。請在每個算子的 Invoke 前後讀 mcycle，**依算子類型加總**，用純軟體版本上板跑 1 筆（約 13 分鐘）。
+
+非 FC/BMM 的算子不會被 NPU 改變，所以現在量到的數字，就是之後真正要對付的瓶頸。結果請貼到本文件最後的「量測紀錄」。
+
+## 四個加速方向（依效益排序）
+
+1. **NPU 做到 AXI 頻寬上限（硬體）**
+   - A（125 列 activation）整塊放在 BRAM 不動，權重每個 byte 只讀一次。
+   - 目標 128 列 × 2 權重 = 256 MAC/cycle，用 DSP 一次算兩個 INT8 乘法。
+   - AXI 用長 burst，讀權重和計算重疊。
+   - mode 1：NPU 內 requant，直接輸出 INT8。
+2. **數學等價的跳過（軟體，助教已同意）**
+   - 最後一層只算 [CLS]（第 0 列）。
+   - 執行時偵測到 softmax 輸出恆為常數的層，跳過只供給它的 Q/K FC 和 Q×Kᵀ，P×V 只算一列再複製。
+   - 每一項都要對任意輸入完全等價，並寫進 README。
+3. **加速最慢的 CPU 算子**：依 profiling 結果，用保留的 funct7 `0x41` 做硬體（例如 softmax 或 LayerNorm）。
+4. **提高時脈**：排名依毫秒計算。時脈以 5 MHz 為一步，助教允許改 CPU 的 RTL 來修時序，但不能改 `build_SoC.tcl` 和 `.xdc`。
+
+## 分工與時程
+
+| 日期 | 硬體（roundspring2003） | 軟體（maxhuangw） |
+|---|---|---|
+| 12/19 | 寫 NPU.v（A 放 BRAM、權重串流），mode 0 先通過模擬 | **逐算子 profiling**；driver 在模擬器（`USE_SOFTWARE_CFU := 1`）上通過 golden |
+| 12/20 | 上板；FC + BMM 通過 golden、timing 通過 → **tag `v1-basic`** | 接上真的 NPU，五筆 golden |
+| 12/21 | mode 1 + PER_ROW + 256 MAC + 長 burst → tag `v2-requant` | requant 表、V 的 FC 直接輸出 Vᵀ、softmax 輸出 stride 128；跳過優化 |
+| 12/22 | 依 profiling 二選一：加速 CPU 算子，或拉高時脈 → **鎖定交件版本** | 整合、五筆 golden、量測表 |
+| 12/23 | 乾淨 checkout 燒錄、確認 bitstream 與 timing | README（Prepare 前處理、跳過優化、自訂設定）、簡報 |
+| 12/24 | 10:00 前交 E3；10:00 後 repo 轉公開；10:10 報告 | 同左 |
+
+**停損點**：12/20 晚上 `v1-basic` 還沒做出來，就取消方向 3 和 4，只做 mode 1 與跳過優化。
+
+## 協作規則
+
+- 介面要改，先改 [npu-isa.md](npu-isa.md)，再改程式。
+- 只 push 到 `main`。每次 push，Actions 會跑 `make -C tools check`，並在 issue #1 @ 對方。
+- 有進度就 push，不要累積在本機，對方才看得到。
+
+## 量測紀錄
+
+| 日期 | commit / tag | 時脈 | 每筆 cycles | 每筆 ms | 備註 |
+|---|---|---|---|---|---|
+| 官方範例 | 純軟體 | 65 MHz | 約 526 億 | 約 809,780 | 模板 README |

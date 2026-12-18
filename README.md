@@ -6,6 +6,7 @@
 
 - [兩人分工、時程與驗收（PDF）](docs/project-plan.pdf)
 - [GEMM 介面與整合順序](docs/gemm-interface.md)
+- [**最後衝刺方向與分工（12/19–12/24）**](docs/direction.md)
 - [NPU 指令與資料格式（軟硬體合約）](docs/npu-isa.md)
 - [預設模型的算子與量化參數](docs/model-operators.tsv)
 
