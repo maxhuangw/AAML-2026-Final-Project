@@ -5,17 +5,18 @@
 
 #include <stdint.h>
 
-#define NPU_FUNCT7 0x40u
+// The assembler stringifies funct7 and funct3 as instruction immediates.
+#define NPU_FUNCT7 0x40
 
 // funct3 values.
-#define NPU_SET_SHAPE 0u   // rs1 = M, rs2 = (N << 16) | K
-#define NPU_SET_A 1u       // rs1 = A address, rs2 = lda (bytes)
-#define NPU_SET_B 2u       // rs1 = B address, rs2 = ldb (bytes)
-#define NPU_SET_C 3u       // rs1 = C address, rs2 = ldc (bytes)
-#define NPU_SET_OFFSET 4u  // rs1 = a_offset (-zA), rs2 = b_offset (-zB)
-#define NPU_SET_QUANT 5u   // rs1 = quant table address, rs2 = NPU_QUANT_WORD()
-#define NPU_START 6u       // rs1 = NPU_MODE_*
-#define NPU_WAIT 7u        // rs1 = NPU_WAIT_*
+#define NPU_SET_SHAPE 0   // rs1 = M, rs2 = (N << 16) | K
+#define NPU_SET_A 1       // rs1 = A address, rs2 = lda (bytes)
+#define NPU_SET_B 2       // rs1 = B address, rs2 = ldb (bytes)
+#define NPU_SET_C 3       // rs1 = C address, rs2 = ldc (bytes)
+#define NPU_SET_OFFSET 4  // rs1 = a_offset (-zA), rs2 = b_offset (-zB)
+#define NPU_SET_QUANT 5   // rs1 = quant table address, rs2 = NPU_QUANT_WORD()
+#define NPU_START 6       // rs1 = NPU_MODE_*
+#define NPU_WAIT 7        // rs1 = NPU_WAIT_*
 
 // START modes.
 #define NPU_MODE_RAW_I32 0u    // C = raw int32 accumulators

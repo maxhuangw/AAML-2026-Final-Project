@@ -18,6 +18,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstdint>
 
+#include "npu_gemm.h"
 #include "tensorflow/lite/kernels/internal/common.h"
 #include "tensorflow/lite/kernels/internal/compatibility.h"
 #include "tensorflow/lite/kernels/internal/portable_tensor_utils.h"
@@ -196,6 +197,18 @@ inline void BatchMatMul(const RuntimeShape& lhs_shape, const int8_t* lhs_data,
   }
 }
 
+namespace batch_matmul {
+
+using aaml::NpuGemmInt8;
+
+template <typename T>
+inline bool NpuGemmInt8(const T*, const T*, const int32_t*, int, int, int,
+                        const FullyConnectedParams&, T*) {
+  return false;
+}
+
+}  // namespace batch_matmul
+
 template <typename T, typename AccumT>
 inline void BatchMatMul(const FullyConnectedParams& params,
                         const RuntimeShape& lhs_shape, const T* lhs_data,
@@ -246,6 +259,12 @@ inline void BatchMatMul(const FullyConnectedParams& params,
         T* out_ptr = output_data +
                      ((b0 * batch_dim1 * batch_dim2) + b1 * batch_dim2 + b2) *
                          lhs_rows * rhs_cols;
+
+        // Reference output is [rhs_cols, lhs_rows], so A is rhs_ptr2.
+        if (batch_matmul::NpuGemmInt8(rhs_ptr2, lhs_ptr2, nullptr, rhs_cols,
+                                     lhs_rows, accum_depth, params, out_ptr)) {
+          continue;
+        }
 
         for (int j = 0; j < rhs_cols; ++j) {
           for (int i = 0; i < lhs_rows; ++i) {

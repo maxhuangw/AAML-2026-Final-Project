@@ -18,7 +18,9 @@ limitations under the License.
 #include <algorithm>
 
 #include "ruy/profiler/instrumentation.h"  // from @ruy
+#include "npu_gemm.h"
 #include "tensorflow/lite/kernels/internal/common.h"
+#include "tensorflow/lite/kernels/internal/reference/integer_ops/fully_connected.h"
 #include "tensorflow/lite/kernels/internal/cppmath.h"
 #include "tensorflow/lite/kernels/internal/quantization_util.h"
 #include "tensorflow/lite/kernels/internal/types.h"
@@ -162,6 +164,24 @@ inline void FullyConnected(
       output_data[out_c + output_depth * b] = accum;
     }
   }
+}
+
+inline void FullyConnected(
+    const FullyConnectedParams& params, const RuntimeShape& input_shape,
+    const int8_t* input_data, const RuntimeShape& filter_shape,
+    const int8_t* filter_data, const RuntimeShape& bias_shape,
+    const int32_t* bias_data, const RuntimeShape& output_shape,
+    int8_t* output_data) {
+  const int output_dim = output_shape.DimensionsCount() - 1;
+  const int k = filter_shape.Dims(filter_shape.DimensionsCount() - 1);
+  if (aaml::NpuGemmInt8(input_data, filter_data, bias_data,
+                        FlatSizeSkipDim(output_shape, output_dim),
+                        output_shape.Dims(output_dim), k, params, output_data)) {
+    return;
+  }
+  reference_integer_ops::FullyConnected(params, input_shape, input_data,
+                                        filter_shape, filter_data, bias_shape,
+                                        bias_data, output_shape, output_data);
 }
 
 inline void ShuffledFullyConnected(
