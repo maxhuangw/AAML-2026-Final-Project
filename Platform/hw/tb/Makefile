@@ -1,7 +1,7 @@
 # RTL unit tests (Icarus Verilog). Run: make -C Platform/hw/tb
 SRCS := ../srcs/NPU.v $(filter-out ../srcs/NPU.v,$(wildcard ../srcs/npu_*.v))
 BUILD ?= build
-TESTS := tb_npu_ctrl tb_npu_load
+TESTS := tb_npu_ctrl tb_npu_load tb_npu_gemm
 
 .PHONY: all clean
 all: $(TESTS:%=$(BUILD)/%.log)

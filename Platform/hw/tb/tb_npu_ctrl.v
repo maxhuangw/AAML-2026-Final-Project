@@ -16,9 +16,20 @@ module tb_npu_ctrl;
         .clk(clk), .rst_n(rst_n), .rs1_i(rs1), .rs2_i(rs2), .NPU_out(out),
         .NPU_start(start), .NPU_done(done), .funct3_i(funct3), .funct7_i(funct7),
         .M_AXI_AWREADY(1'b1), .M_AXI_WREADY(1'b1), .M_AXI_BRESP(2'b00), .M_AXI_BVALID(1'b0),
-        .M_AXI_ARREADY(1'b1), .M_AXI_RID(4'd0), .M_AXI_RDATA(32'd0), .M_AXI_RRESP(2'b00),
-        .M_AXI_RLAST(1'b0), .M_AXI_RVALID(1'b0)
+        .M_AXI_ARADDR(araddr), .M_AXI_ARLEN(arlen), .M_AXI_ARVALID(arvalid),
+        .M_AXI_ARREADY(arready), .M_AXI_RID(4'd0), .M_AXI_RDATA(rdata), .M_AXI_RRESP(rresp),
+        .M_AXI_RLAST(rlast), .M_AXI_RVALID(rvalid), .M_AXI_RREADY(rready)
     );
+
+    // The engine now really reads memory: give it a small one at address 0.
+    wire [31:0] araddr; wire [7:0] arlen; wire arvalid, arready;
+    wire [31:0] rdata; wire [1:0] rresp; wire rlast, rvalid, rready;
+    axi_mem_model #(.BASE(32'h0), .BYTES(1 << 16)) mem (
+        .clk(clk), .rst_n(rst_n), .ARADDR(araddr), .ARLEN(arlen), .ARVALID(arvalid),
+        .ARREADY(arready), .RDATA(rdata), .RRESP(rresp), .RLAST(rlast), .RVALID(rvalid),
+        .RREADY(rready)
+    );
+    initial mem.max_latency = 20;
 
     // Issue one instruction the way Backend_top does: a one-cycle start
     // pulse, then wait (stalled) for done. Returns NPU_out and the cycle count.
@@ -103,7 +114,8 @@ module tb_npu_ctrl;
         npu(7, 0, 0); expect_eq(result, 0, "WAIT blocks until done");
         if (latency < 5) begin failures = failures + 1; $display("FAIL WAIT did not block (%0d)", latency); end
         npu(7, 1, 0); expect_eq(result, 0, "POLL after done");
-        npu(7, 3, 0); expect_eq(result, 20, "compute cycle counter");
+        npu(7, 3, 0);
+        if (result == 0) begin failures = failures + 1; $display("FAIL compute cycle counter is 0"); end
 
         // WAIT issued exactly when the engine finishes must see the new status.
         setup_ok;
