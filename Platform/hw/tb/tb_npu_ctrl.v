@@ -1,6 +1,6 @@
 `timescale 1ns / 1ps
 // Step 2 test: NPU.v instruction decoder, registers and status codes, with
-// the stub engine. Expected values follow npu_emulator.cc / docs/npu-isa.md.
+// the real engine on a small memory. Expected values follow npu_emulator.cc / docs/npu-isa.md.
 module tb_npu_ctrl;
     reg clk = 0, rst_n = 0;
     always #5 clk = ~clk;
@@ -15,19 +15,28 @@ module tb_npu_ctrl;
     NPU dut (
         .clk(clk), .rst_n(rst_n), .rs1_i(rs1), .rs2_i(rs2), .NPU_out(out),
         .NPU_start(start), .NPU_done(done), .funct3_i(funct3), .funct7_i(funct7),
-        .M_AXI_AWREADY(1'b1), .M_AXI_WREADY(1'b1), .M_AXI_BRESP(2'b00), .M_AXI_BVALID(1'b0),
+        .M_AXI_AWADDR(awaddr), .M_AXI_AWLEN(awlen), .M_AXI_AWVALID(awvalid),
+        .M_AXI_AWREADY(awready), .M_AXI_WDATA(wdata), .M_AXI_WSTRB(wstrb),
+        .M_AXI_WLAST(wlast), .M_AXI_WVALID(wvalid), .M_AXI_WREADY(wready),
+        .M_AXI_BRESP(bresp), .M_AXI_BVALID(bvalid), .M_AXI_BREADY(bready),
         .M_AXI_ARADDR(araddr), .M_AXI_ARLEN(arlen), .M_AXI_ARVALID(arvalid),
         .M_AXI_ARREADY(arready), .M_AXI_RID(4'd0), .M_AXI_RDATA(rdata), .M_AXI_RRESP(rresp),
         .M_AXI_RLAST(rlast), .M_AXI_RVALID(rvalid), .M_AXI_RREADY(rready)
     );
 
-    // The engine now really reads memory: give it a small one at address 0.
+    // The engine really reads and writes memory: give it a small one at 0.
     wire [31:0] araddr; wire [7:0] arlen; wire arvalid, arready;
     wire [31:0] rdata; wire [1:0] rresp; wire rlast, rvalid, rready;
+    wire [31:0] awaddr; wire [7:0] awlen; wire awvalid, awready;
+    wire [31:0] wdata; wire [3:0] wstrb; wire wlast, wvalid, wready;
+    wire [1:0] bresp; wire bvalid, bready;
     axi_mem_model #(.BASE(32'h0), .BYTES(1 << 16)) mem (
         .clk(clk), .rst_n(rst_n), .ARADDR(araddr), .ARLEN(arlen), .ARVALID(arvalid),
         .ARREADY(arready), .RDATA(rdata), .RRESP(rresp), .RLAST(rlast), .RVALID(rvalid),
-        .RREADY(rready)
+        .RREADY(rready),
+        .AWADDR(awaddr), .AWLEN(awlen), .AWVALID(awvalid), .AWREADY(awready),
+        .WDATA(wdata), .WSTRB(wstrb), .WLAST(wlast), .WVALID(wvalid), .WREADY(wready),
+        .BRESP(bresp), .BVALID(bvalid), .BREADY(bready)
     );
     initial mem.max_latency = 20;
 

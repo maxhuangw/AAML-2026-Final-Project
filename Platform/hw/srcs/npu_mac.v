@@ -13,7 +13,8 @@
 //   S2 a2[m] = lane k%4 of row m        (9-bit A + a_off, from the A buffer)
 //   S3 p3[m] = a2[m] * b2               (9 x 9 -> 18-bit, DSP48)
 //   S4 acc[m] = (k == 0 ? 0 : acc[m]) + p3[m]
-//   S5 col_acc = acc after k == K-1
+//   S5 col_valid: acc holds column n for exactly this cycle; the C buffer
+//      copies all ROWS accumulators in this one cycle (no output register).
 module npu_mac #(
     parameter ROWS = 128
 ) (
@@ -37,9 +38,10 @@ module npu_mac #(
     // flow control from the C side: a new column may start only when ok
     input col_start_ok,
     output [12:0] next_col,
+    output col_start,              // pulse: the first byte of a column enters S0
 
-    output reg col_valid,
-    output reg [12:0] col_n,
+    output col_valid,              // col_acc is column col_n in this cycle only
+    output [12:0] col_n,
     output [ROWS*32-1:0] col_acc,
     output busy
 );
@@ -53,6 +55,7 @@ module npu_mac #(
 
     wire [10:0] k_now = wbase_k + {9'd0, idx};
     wire emit = have && (k_now != 0 || col_start_ok);
+    assign col_start = emit && k_now == 0;
     wire word_end = emit && ({1'b0, idx} == nbytes - 3'd1);
     assign in_ready = !have || word_end;
     wire in_fire = in_valid && in_ready;
@@ -126,41 +129,43 @@ module npu_mac #(
             v2 <= 0; first2 <= 0; last2 <= 0; b2 <= 0; n2 <= 0;
             v3 <= 0; first3 <= 0; last3 <= 0; n3 <= 0;
             last4 <= 0; n4 <= 0;
-            col_valid <= 0; col_n <= 0;
         end else begin
             v1 <= v0; first1 <= first0; last1 <= last0; lane1 <= k0[1:0];
             b1 <= $signed({b0[7], b0}) + $signed(b_off); n1 <= n0;
             v2 <= v1; first2 <= first1; last2 <= last1; b2 <= b1; n2 <= n1;
             v3 <= v2; first3 <= first2; last3 <= last2; n3 <= n2;
             last4 <= v3 && last3; n4 <= n3;
-            col_valid <= last4;
-            if (last4) col_n <= n4;
         end
     end
+    assign col_valid = last4;
+    assign col_n = n4;
 
     // ---- per-row datapath ----
     genvar m;
     generate
         for (m = 0; m < ROWS; m = m + 1) begin : g_lane
-            wire [35:0] row = abuf_rdata[m*36 +: 36];
             reg signed [8:0] a2;
             (* use_dsp = "yes" *) reg signed [17:0] p3;
             reg signed [31:0] acc;
-            reg [31:0] out_r;
+            // Lane slices are read inside the clocked block, not through a
+            // per-lane wire: 128 continuous part-selects of the 4608-bit bus
+            // made Icarus about 25x slower. The hardware is the same.
             always @(posedge clk) begin
                 case (lane1)
-                    2'd0: a2 <= row[8:0];
-                    2'd1: a2 <= row[17:9];
-                    2'd2: a2 <= row[26:18];
-                    default: a2 <= row[35:27];
+                    2'd0: a2 <= abuf_rdata[m*36 + 0 +: 9];
+                    2'd1: a2 <= abuf_rdata[m*36 + 9 +: 9];
+                    2'd2: a2 <= abuf_rdata[m*36 + 18 +: 9];
+                    default: a2 <= abuf_rdata[m*36 + 27 +: 9];
                 endcase
                 p3 <= a2 * b2;
-                if (v3) acc <= (first3 ? 32'sd0 : acc) + {{14{p3[17]}}, p3};
-                if (last4) out_r <= acc;
+                // Written as load-or-accumulate so Vivado packs the multiply
+                // and the accumulator into one DSP48 (OPMODE Z = 0 or P).
+                // "(first ? 0 : acc) + p" maps to two DSPs per lane.
+                if (v3) acc <= first3 ? {{14{p3[17]}}, p3} : acc + {{14{p3[17]}}, p3};
             end
-            assign col_acc[m*32 +: 32] = out_r;
+            assign col_acc[m*32 +: 32] = acc;
         end
     endgenerate
 
-    assign busy = have || v0 || v1 || v2 || v3 || last4 || col_valid;
+    assign busy = have || v0 || v1 || v2 || v3 || last4;
 endmodule

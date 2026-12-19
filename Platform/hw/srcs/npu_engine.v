@@ -6,10 +6,15 @@
 //        --A done-> COMPUTE : reader reads B (N rows x K bytes, stride ldb)
 //                             and every word goes to the MAC array, which
 //                             emits one column of C per row of B
-//        --B done and MAC empty--> DONE : report status
+//        --B done and MAC empty--> STORE : the writer finishes the last tile
+//        --every B response back--> DONE : report status
 //
-// STEP 5: columns come out on col_valid/col_n/col_acc (probed by the test).
-// Step 6 adds the C buffer and the AXI writer; until then AXI writes idle.
+// Columns go from the MAC into the C buffer (npu_c_buffer) and from there to
+// memory through npu_axi_writer, which runs during COMPUTE too. If the
+// writer falls behind, col_start_ok stops the MAC at the next column.
+//
+// Cycle counters (WAIT 2/3/4): load = LOAD_A, compute = COMPUTE (including
+// stalls caused by the writer), store = STORE (the write tail after compute).
 module npu_engine (
     input clk,
     input rst_n,
@@ -48,7 +53,7 @@ module npu_engine (
     output M_AXI_RREADY
 );
     localparam ROWS = 128;
-    localparam [1:0] IDLE = 2'd0, LOAD_A = 2'd1, COMPUTE = 2'd2;
+    localparam [1:0] IDLE = 2'd0, LOAD_A = 2'd1, COMPUTE = 2'd2, STORE = 2'd3;
     localparam [31:0] ST_OK = 0, ST_AXI_ERR = 5;
 
     reg [1:0] state;
@@ -100,7 +105,7 @@ module npu_engine (
 
     // ---- MAC array ----
     wire mac_busy;
-    wire col_valid;
+    wire col_valid, col_start, col_start_ok;
     wire [12:0] col_n, next_col;
     wire [ROWS*32-1:0] col_acc;
 
@@ -110,8 +115,33 @@ module npu_engine (
         .in_data(out_data), .in_row(out_row), .in_word(out_word),
         .in_row_last(out_row_last),
         .abuf_raddr(abuf_raddr), .abuf_rdata(abuf_rdata),
-        .col_start_ok(1'b1), .next_col(next_col),
+        .col_start_ok(col_start_ok), .next_col(next_col), .col_start(col_start),
         .col_valid(col_valid), .col_n(col_n), .col_acc(col_acc), .busy(mac_busy)
+    );
+
+    // ---- C buffer + writer ----
+    wire [6:0] cbuf_row;
+    wire [5:0] cbuf_slot;
+    wire [31:0] cbuf_data;
+    wire wr_idle, wr_error;
+    reg wr_start;
+
+    npu_c_buffer #(.ROWS(ROWS)) u_cbuf (
+        .clk(clk), .wr_en(col_valid), .wr_slot(col_n[5:0]), .wr_data(col_acc),
+        .rd_row(cbuf_row), .rd_slot(cbuf_slot), .rd_data(cbuf_data)
+    );
+
+    npu_axi_writer u_writer (
+        .clk(clk), .rst_n(rst_n), .start(wr_start),
+        .c_addr(c_addr), .ldc(ldc), .rows(m), .cols(n),
+        .col_start(col_start), .col_land(col_valid), .col_start_ok(col_start_ok),
+        .buf_row(cbuf_row), .buf_slot(cbuf_slot), .buf_data(cbuf_data),
+        .idle(wr_idle), .error(wr_error),
+        .M_AXI_AWADDR(M_AXI_AWADDR), .M_AXI_AWLEN(M_AXI_AWLEN),
+        .M_AXI_AWVALID(M_AXI_AWVALID), .M_AXI_AWREADY(M_AXI_AWREADY),
+        .M_AXI_WDATA(M_AXI_WDATA), .M_AXI_WSTRB(M_AXI_WSTRB), .M_AXI_WLAST(M_AXI_WLAST),
+        .M_AXI_WVALID(M_AXI_WVALID), .M_AXI_WREADY(M_AXI_WREADY),
+        .M_AXI_BRESP(M_AXI_BRESP), .M_AXI_BVALID(M_AXI_BVALID), .M_AXI_BREADY(M_AXI_BREADY)
     );
 
     // ---- controller ----
@@ -120,16 +150,19 @@ module npu_engine (
             state <= IDLE; axi_err <= 0; rd_done_seen <= 0;
             k_r <= 0; a_off_r <= 0; b_off_r <= 0;
             rd_start <= 0; rd_base <= 0; rd_stride <= 0; rd_rows <= 0;
+            wr_start <= 0;
             done <= 0; status <= ST_OK;
             cyc_load <= 0; cyc_compute <= 0; cyc_store <= 0;
         end else begin
             rd_start <= 0;
+            wr_start <= 0;
             done <= 0;
             case (state)
                 IDLE: if (start) begin
                     k_r <= k; a_off_r <= a_off; b_off_r <= b_off;
                     rd_base <= a_addr; rd_stride <= lda; rd_rows <= {5'd0, m};
                     rd_start <= 1;
+                    wr_start <= 1;
                     axi_err <= 0;
                     cyc_load <= 0; cyc_compute <= 0; cyc_store <= 0;
                     state <= LOAD_A;
@@ -152,9 +185,13 @@ module npu_engine (
                     end
                     // rd_start is still high in the first COMPUTE cycle, so the
                     // reader is idle-but-starting then; rd_done_seen guards it.
-                    if (rd_done_seen && !mac_busy) begin
+                    if (rd_done_seen && !mac_busy) state <= STORE;
+                end
+                STORE: begin
+                    cyc_store <= cyc_store + 1;
+                    if (wr_idle) begin
                         done <= 1;
-                        status <= axi_err ? ST_AXI_ERR : ST_OK;
+                        status <= (axi_err || wr_error) ? ST_AXI_ERR : ST_OK;
                         state <= IDLE;
                     end
                 end
@@ -163,8 +200,4 @@ module npu_engine (
         end
     end
 
-    // AXI write channels: step 6.
-    assign M_AXI_AWADDR = 0; assign M_AXI_AWLEN = 0; assign M_AXI_AWVALID = 0;
-    assign M_AXI_WDATA = 0; assign M_AXI_WSTRB = 4'hF; assign M_AXI_WLAST = 0;
-    assign M_AXI_WVALID = 0; assign M_AXI_BREADY = 1;
 endmodule
