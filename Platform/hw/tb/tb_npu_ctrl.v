@@ -1,0 +1,127 @@
+`timescale 1ns / 1ps
+// Step 2 test: NPU.v instruction decoder, registers and status codes, with
+// the stub engine. Expected values follow npu_emulator.cc / docs/npu-isa.md.
+module tb_npu_ctrl;
+    reg clk = 0, rst_n = 0;
+    always #5 clk = ~clk;
+
+    reg [31:0] rs1, rs2, funct7;
+    reg [3:0] funct3;
+    reg start = 0;
+    wire [31:0] out;
+    wire done;
+    integer failures = 0;
+
+    NPU dut (
+        .clk(clk), .rst_n(rst_n), .rs1_i(rs1), .rs2_i(rs2), .NPU_out(out),
+        .NPU_start(start), .NPU_done(done), .funct3_i(funct3), .funct7_i(funct7),
+        .M_AXI_AWREADY(1'b1), .M_AXI_WREADY(1'b1), .M_AXI_BRESP(2'b00), .M_AXI_BVALID(1'b0),
+        .M_AXI_ARREADY(1'b1), .M_AXI_RID(4'd0), .M_AXI_RDATA(32'd0), .M_AXI_RRESP(2'b00),
+        .M_AXI_RLAST(1'b0), .M_AXI_RVALID(1'b0)
+    );
+
+    // Issue one instruction the way Backend_top does: a one-cycle start
+    // pulse, then wait (stalled) for done. Returns NPU_out and the cycle count.
+    reg [31:0] result;
+    integer latency;
+    task op(input [6:0] f7, input [2:0] f3, input [31:0] a, input [31:0] b);
+        begin
+            @(negedge clk);
+            funct7 = {25'd0, f7}; funct3 = {1'b0, f3}; rs1 = a; rs2 = b; start = 1;
+            @(negedge clk);
+            start = 0;
+            latency = 1;
+            while (!done) begin @(negedge clk); latency = latency + 1; end
+            result = out;
+        end
+    endtask
+    task npu(input [2:0] f3, input [31:0] a, input [31:0] b);
+        op(7'h40, f3, a, b);
+    endtask
+    task expect_eq(input [31:0] got, input [31:0] want, input [8*48-1:0] what);
+        if (got !== want) begin
+            failures = failures + 1;
+            $display("FAIL %0s: got %0d (0x%08x) want %0d", what, got, got, want);
+        end
+    endtask
+
+    // A valid 2x2x3 setup.
+    task setup_ok;
+        begin
+            npu(0, 2, (2 << 16) | 3);
+            npu(1, 32'h1000, 4);
+            npu(2, 32'h2000, 4);
+            npu(3, 32'h3000, 16);
+            npu(4, 0, 0);
+        end
+    endtask
+
+    initial begin
+        rs1 = 0; rs2 = 0; funct3 = 0; funct7 = 0;
+        repeat (3) @(negedge clk);
+        rst_n = 1;
+
+        // Reset state: WAIT reports OK, configuration instructions reply OK quickly.
+        npu(7, 0, 0); expect_eq(result, 0, "WAIT after reset");
+        setup_ok;
+        expect_eq(result, 0, "SET_OFFSET ok");
+        if (latency > 3) begin failures = failures + 1; $display("FAIL SET latency %0d", latency); end
+
+        // START errors, same order and codes as the emulator's CheckErrors.
+        npu(0, 0, (2 << 16) | 3); npu(6, 0, 0); expect_eq(result, 2, "M=0 -> BAD_SHAPE");
+        npu(7, 0, 0); expect_eq(result, 2, "WAIT after rejected START");
+        npu(0, 129, (2 << 16) | 3); npu(6, 0, 0); expect_eq(result, 2, "M=129");
+        npu(0, 2, (2 << 16) | 2049); npu(6, 0, 0); expect_eq(result, 2, "K=2049");
+        npu(0, 2, (4097 << 16) | 3); npu(6, 0, 0); expect_eq(result, 2, "N=4097");
+        setup_ok; npu(1, 32'h1001, 4); npu(6, 0, 0); expect_eq(result, 3, "misaligned A");
+        setup_ok; npu(2, 32'h2000, 6); npu(6, 0, 0); expect_eq(result, 3, "misaligned ldb");
+        setup_ok; npu(3, 32'h3000, 4); npu(6, 0, 0); expect_eq(result, 6, "ldc < N*4");
+        setup_ok; npu(1, 32'h1000, 0); npu(6, 0, 0); expect_eq(result, 6, "lda < K");
+        setup_ok; npu(6, 2, 0); expect_eq(result, 4, "bad mode");
+        npu(6, 1, 0); expect_eq(result, 4, "mode 1 not built yet");
+
+        // SET_OFFSET range: rejected values keep the old ones.
+        npu(4, 32'd129, 0); expect_eq(result, 6, "offset 129");
+        npu(4, -32'sd129, 0); expect_eq(result, 6, "offset -129");
+        npu(4, 32'd128, -32'sd128); expect_eq(result, 0, "offset 128/-128");
+        expect_eq(dut.a_off_r, 128, "a_off kept");
+        npu(4, 32'd200, 0);
+        expect_eq(dut.a_off_r, 128, "a_off unchanged after reject");
+
+        // Unknown funct7 and WAIT selector.
+        op(7'h41, 0, 0, 0); expect_eq(result, 4, "funct7 0x41");
+        op(7'h05, 0, 1, 2); expect_eq(result, 4, "funct7 0x05");
+        npu(7, 9, 0); expect_eq(result, 4, "WAIT selector 9");
+
+        // A good START runs in the background.
+        setup_ok;
+        npu(6, 0, 0); expect_eq(result, 0, "START ok");
+        npu(7, 1, 0); expect_eq(result, 32'h8000_0000, "POLL busy");
+        npu(0, 5, 5); expect_eq(result, 1, "SET while busy -> BUSY");
+        expect_eq(dut.m_r, 2, "M unchanged while busy");
+        npu(6, 0, 0); expect_eq(result, 1, "START while busy -> BUSY");
+        npu(7, 0, 0); expect_eq(result, 0, "WAIT blocks until done");
+        if (latency < 5) begin failures = failures + 1; $display("FAIL WAIT did not block (%0d)", latency); end
+        npu(7, 1, 0); expect_eq(result, 0, "POLL after done");
+        npu(7, 3, 0); expect_eq(result, 20, "compute cycle counter");
+
+        // WAIT issued exactly when the engine finishes must see the new status.
+        setup_ok;
+        npu(6, 0, 0);
+        // Make the stub finish with an error so old (OK) and new status differ.
+        force dut.u_engine.status = 32'd5;
+        wait (dut.engine_done);
+        #1;  // start is sampled on the next edge, while engine_done is still high
+        funct7 = 32'h40; funct3 = 4'd7; rs1 = 0; rs2 = 0; start = 1;
+        @(posedge clk); #1 start = 0;
+        while (!done) @(negedge clk);
+        expect_eq(out, 5, "WAIT in the done cycle sees new status");
+        release dut.u_engine.status;
+
+        if (failures == 0) $display("tb_npu_ctrl: PASS");
+        else $display("tb_npu_ctrl: FAIL (%0d)", failures);
+        $finish;
+    end
+
+    initial begin #200000; $display("tb_npu_ctrl: TIMEOUT"); $finish; end
+endmodule
