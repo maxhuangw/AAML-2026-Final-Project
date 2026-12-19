@@ -86,8 +86,9 @@ std::vector<std::vector<std::pair<uint32_t, uint8_t>>> patches;
 
 struct Tracked {
   uint32_t m = 0, n = 0, k = 0;
-  int ra = -1, rb = -1, rc = -1;  // program entries of the live SET_A/B/C
+  int ra = -1, rb = -1, rc = -1, rq = -1;  // program entries of the live SET_A/B/C/QUANT
   uint32_t lda = 0, ldb = 0, ldc = 0;
+  uint32_t qword = 0;  // rs2 of the live SET_QUANT
 } live;
 
 struct CaseInfo {
@@ -136,23 +137,32 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
     case NPU_SET_A: live.ra = idx; live.lda = (uint32_t)rs2; break;
     case NPU_SET_B: live.rb = idx; live.ldb = (uint32_t)rs2; break;
     case NPU_SET_C: live.rc = idx; live.ldc = (uint32_t)rs2; break;
+    case NPU_SET_QUANT: live.rq = idx; live.qword = (uint32_t)rs2; break;
     default: break;
   }
   program.push_back(e);
   if (funct3 == NPU_START) {
     // Copy the regions in before the emulator writes C. Only a START that
     // passes every check touches memory; the emulator must agree.
+    // mode 1 adds the requant table. The hardware does not check table
+    // entries (the spec allows that), so this generator never writes bad ones.
+    const bool requant = rs1 == NPU_MODE_REQUANT_I8;
+    const uint32_t ob = requant ? 1 : 4;
+    const uint32_t flags = (live.qword >> 8) & 0xFF;
+    const uint32_t entries = (flags & 1) ? ((flags & 2) ? live.m : live.n) : 1;
     const bool good =
-        rs1 == NPU_MODE_RAW_I32 && live.m >= 1 && live.m <= NPU_MAX_M && live.n >= 1 &&
-        live.n <= NPU_MAX_N && live.k >= 1 && live.k <= NPU_MAX_K && live.ra >= 0 &&
-        live.rb >= 0 && live.rc >= 0 &&
+        (rs1 == NPU_MODE_RAW_I32 || requant) && live.m >= 1 && live.m <= NPU_MAX_M &&
+        live.n >= 1 && live.n <= NPU_MAX_N && live.k >= 1 && live.k <= NPU_MAX_K &&
+        live.ra >= 0 && live.rb >= 0 && live.rc >= 0 && (!requant || live.rq >= 0) &&
         ((program[live.ra].rs1 | program[live.rb].rs1 | program[live.rc].rs1 | live.lda |
-          live.ldb | live.ldc) & 3) == 0 &&
-        live.lda >= live.k && live.ldb >= live.k && live.ldc >= 4 * live.n;
+          live.ldb | live.ldc | (requant ? program[live.rq].rs1 : 0)) & 3) == 0 &&
+        live.lda >= live.k && live.ldb >= live.k && live.ldc >= ob * live.n &&
+        (!requant || (int8_t)(live.qword >> 16) <= (int8_t)(live.qword >> 24));
     if (good) {
       Bind(live.ra, (live.m - 1) * live.lda + RowBytes(live.k), false);
       Bind(live.rb, (live.n - 1) * live.ldb + RowBytes(live.k), false);
-      Bind(live.rc, (live.m - 1) * live.ldc + 4 * live.n, true);
+      Bind(live.rc, (live.m - 1) * live.ldc + ob * live.n, true);
+      if (requant) Bind(live.rq, 12 * entries, false);
     }
     const uint32_t st = npu_emulator_op(funct3, rs1, rs2);
     if (good != (st == NPU_OK)) Fail("generator and emulator disagree on a START check");
@@ -160,8 +170,10 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
       const Region& rc = regions[program[live.rc].region];
       memcpy(&exp_img[rc.dev], (const void*)rc.host, rc.len);
       char buf[96];
-      snprintf(buf, sizeof buf, "M=%u N=%u K=%u lda=%u ldb=%u ldc=%u", live.m, live.n,
-               live.k, live.lda, live.ldb, live.ldc);
+      snprintf(buf, sizeof buf, "mode %u M=%u N=%u K=%u lda=%u ldb=%u ldc=%u%s",
+               (unsigned)rs1, live.m, live.n, live.k, live.lda, live.ldb, live.ldc,
+               !requant ? "" : (flags & 2) ? " per-row" : (flags & 1) ? " per-channel"
+                                                                     : " per-tensor");
       cases.back().starts.push_back(buf);
     }
     program.back().out = st;
@@ -275,6 +287,91 @@ void Sequences() {
   Op(NPU_WAIT, NPU_WAIT_BLOCK, 0);
 }
 
+// ---- mode 1 (requant) ----
+// A table of `entries` random entries: realistic multipliers and shifts
+// mostly, extremes sometimes, all within the spec's limits.
+NpuQuantEntry* Table(int entries, bool extreme) {
+  auto* t = (NpuQuantEntry*)Buffer(12 * (size_t)entries, 0);
+  for (int i = 0; i < entries; ++i) {
+    const uint32_t r = Rng() % 8;
+    t[i].bias = (Rng() & 1) ? RandInt(-200000, 200000) : 0;
+    t[i].multiplier = (int32_t)(0x40000000u + (Rng() & 0x3FFFFFFFu));
+    t[i].shift = RandInt(-12, 0);
+    if (extreme) {
+      if (r == 0) t[i].multiplier = 0;
+      if (r == 1) t[i].multiplier = 0x7FFFFFFF;
+      if (r == 2) t[i].shift = RandInt(-31, 30);
+      if (r == 3) t[i].bias = (Rng() & 1) ? 0x7FFFFFFF : (int32_t)0x80000000;
+      if (r == 4) t[i].shift = RandInt(1, 4);
+    }
+  }
+  return t;
+}
+
+// One mode 1 START with fresh A, B, C and table.
+void Requant(const char* name, int m, int n, int k, uint32_t flags, int zp, int lo, int hi,
+             int a_off, int b_off, uint32_t ldc_pad, bool extreme) {
+  BeginCase(name);
+  const uint32_t ld = RowBytes(k);
+  int8_t* a = Buffer((size_t)m * ld, 0);
+  int8_t* b = Buffer((size_t)n * ld, 0);
+  const uint32_t ldc = ((n + 3) & ~3u) + ldc_pad;
+  int8_t* c = Buffer((size_t)m * ldc, 0);
+  const int entries = (flags & 1) ? ((flags & 2) ? m : n) : 1;
+  NpuQuantEntry* t = Table(entries, extreme);
+  Op(NPU_SET_SHAPE, m, ((uint32_t)n << 16) | k);
+  Op(NPU_SET_A, (uintptr_t)a, ld);
+  Op(NPU_SET_B, (uintptr_t)b, ld);
+  Op(NPU_SET_C, (uintptr_t)c, ldc);
+  Op(NPU_SET_OFFSET, (uintptr_t)(uint32_t)a_off, (uintptr_t)(uint32_t)b_off);
+  Op(NPU_SET_QUANT, (uintptr_t)t, NPU_QUANT_WORD(zp, flags, lo, hi));
+  if (Op(NPU_START, NPU_MODE_REQUANT_I8, 0) != NPU_OK) Fail(name);
+  Op(NPU_WAIT, NPU_WAIT_BLOCK, 0);
+}
+
+void RequantSequences() {
+  BeginCase("mode 1 errors, then mode 1 / mode 0 / mode 1 on the same registers");
+  int8_t* a = Buffer(16 * 20, 0);
+  int8_t* b = Buffer(40 * 20, 0);
+  int8_t* c = Buffer(16 * 160, 0);
+  NpuQuantEntry* t = Table(40, false);
+  Op(NPU_SET_SHAPE, 16, (40u << 16) | 20);
+  Op(NPU_SET_A, (uintptr_t)a, 20);
+  Op(NPU_SET_B, (uintptr_t)b, 20);
+  Op(NPU_SET_C, (uintptr_t)c, 160);
+  Op(NPU_SET_OFFSET, 7, (uintptr_t)(uint32_t)-3);
+  Op(NPU_SET_QUANT, (uintptr_t)t + 2, NPU_QUANT_WORD(0, 1, -128, 127));  // misaligned
+  Op(NPU_START, NPU_MODE_REQUANT_I8, 0);
+  Op(NPU_WAIT, NPU_WAIT_BLOCK, 0);
+  Op(NPU_SET_QUANT, (uintptr_t)t, NPU_QUANT_WORD(0, 1, 5, -5));  // min > max
+  Op(NPU_START, NPU_MODE_REQUANT_I8, 0);
+  Op(NPU_WAIT, NPU_WAIT_BLOCK, 0);
+  Op(NPU_SET_C, (uintptr_t)c, 36);  // ldc < N
+  Op(NPU_SET_QUANT, (uintptr_t)t, NPU_QUANT_WORD(-3, 1, -100, 90));
+  Op(NPU_START, NPU_MODE_REQUANT_I8, 0);
+  Op(NPU_WAIT, NPU_WAIT_BLOCK, 0);
+  Op(NPU_SET_C, (uintptr_t)c, 40);
+  Op(NPU_START, NPU_MODE_REQUANT_I8, 0);
+  Op(NPU_WAIT, NPU_WAIT_BLOCK, 0);
+  Op(NPU_SET_C, (uintptr_t)c, 160);
+  Op(NPU_START, NPU_MODE_RAW_I32, 0);
+  Op(NPU_WAIT, NPU_WAIT_BLOCK, 0);
+  Op(NPU_SET_C, (uintptr_t)c + 4, 44);
+  Op(NPU_SET_QUANT, (uintptr_t)t, NPU_QUANT_WORD(9, 0, -128, 127));  // per-tensor now
+  Op(NPU_START, NPU_MODE_REQUANT_I8, 0);
+  Op(NPU_WAIT, NPU_WAIT_BLOCK, 0);
+
+  Requant("mode 1 tiny: M=1 N=1 K=1", 1, 1, 1, 0, 0, -128, 127, 0, 0, 0, false);
+  Requant("mode 1 per-channel, N%4 != 0 (partial words): M=7 N=37 K=9", 7, 37, 9, 1, -5,
+          -128, 127, 3, -11, 4, false);
+  Requant("mode 1 extremes: every shift, mult 0 / max, bias min / max, narrow clamp", 33, 70,
+          45, 1, 17, -20, 33, -128, 128, 0, true);
+  Requant("mode 1 per-row (V^T): M=128 N=13 K=21", 128, 13, 21, 3, 4, -128, 127, 1, 2, 8,
+          true);
+  Requant("mode 1 rows cross 4 KiB pages: M=40 N=203 K=5, ldc=232", 40, 203, 5, 1, 0, -128,
+          127, -1, 1, 28, false);
+}
+
 void Write(const std::string& dir) {
   auto open = [&](const char* f) {
     FILE* fp = fopen((dir + "/" + f).c_str(), "w");
@@ -291,7 +388,8 @@ void Write(const std::string& dir) {
   for (const Entry& e : program) {
     uint32_t rs1 = (uint32_t)e.rs1;
     if (e.region >= 0) rs1 = kBase + regions[e.region].dev;
-    else if (e.kind >= NPU_SET_A && e.kind <= NPU_SET_C && e.rs1 > 0xFFFFFFFFu)
+    else if (((e.kind >= NPU_SET_A && e.kind <= NPU_SET_C) || e.kind == NPU_SET_QUANT) &&
+             e.rs1 > 0xFFFFFFFFu)
       rs1 = kBase + (uint32_t)(e.rs1 & 0xFFF);  // never used by a good START
     fprintf(fp, "%08x\n%08x\n%08x\n%08x\n", e.kind, rs1, (uint32_t)e.rs2, e.out);
   }
@@ -323,6 +421,7 @@ int main(int argc, char** argv) {
 
   // Small cases first: they are the --quick subset.
   Sequences();
+  RequantSequences();
   Driver("FC tiles: M=129 N=131 K=7, unaligned (packing, 2x2 tiles)", 129, 131, 7, -19, 43, 1);
   Driver("classifier: M=1 N=2 K=512", 1, 2, 512, -56, 0);
   Driver("random tail K=13, offsets -128/+128", 5, 9, 13, -128, 128);
@@ -335,6 +434,14 @@ int main(int argc, char** argv) {
     // BatchMatMul calls the driver as (rhs, lhs, M=rhs_cols, N=lhs_rows, K).
     Driver("Q x Kt: M=125 N=125 K=64", 125, 125, 64, 21, -7);
     Driver("P x V: M=64 N=125 K=125 (packed to stride 128), P zp -128", 64, 125, 125, -9, 128);
+    Requant("mode 1 FC (N cut 512->40): M=125 K=512 per-channel", 125, 40, 512, 1, -7, -128,
+            127, 56, 0, 0, false);
+    Requant("mode 1 FFN up, GELU-free clamp (N cut 2048->72): M=125 K=512", 125, 72, 512, 1,
+            0, -128, 127, -12, 0, 0, false);
+    Requant("mode 1 Q x Kt per-tensor: M=125 N=125 K=64", 125, 125, 64, 0, 3, -128, 127, 21,
+            -7, 0, false);
+    Requant("mode 1 V^T per-row: M=128 N=125 K=512", 128, 125, 512, 3, -1, -128, 127, 0, 56,
+            0, false);
   }
   Write(argv[1]);
   printf("npu_vectors: %zu cases, %zu instructions, %zu WAITs, image %u KiB used\n",

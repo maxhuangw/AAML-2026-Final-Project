@@ -5,7 +5,7 @@ TFLM := ../tflite-micro
 PROJECT := ../Platform/sw/project
 
 .DEFAULT_GOAL := check
-.PHONY: check model-ops vectors
+.PHONY: check model-ops vectors requant-vectors
 
 APP := ../Platform/sw/app
 
@@ -34,3 +34,9 @@ vectors: $(BUILD_DIR)/npu_vectors
 
 $(BUILD_DIR)/npu_vectors: npu_vectors.cc $(PROJECT)/npu_emulator.cc $(PROJECT)/npu_emulator.h $(PROJECT)/npu_isa.h $(PROJECT)/npu_gemm.cc $(PROJECT)/npu_gemm.h | $(BUILD_DIR)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++17 -I$(PROJECT) -I$(APP) -isystem $(TFLM) -isystem $(TFLM)/third_party/gemmlowp -isystem $(TFLM)/third_party/flatbuffers/include $(filter %.cc,$^) -o "$@"
+
+# Requant pipeline vectors (npu_requant.v), from the emulator's integer steps.
+requant-vectors: $(BUILD_DIR)/requant_vectors
+
+$(BUILD_DIR)/requant_vectors: requant_vectors.cc $(PROJECT)/npu_emulator.cc $(PROJECT)/npu_emulator.h | $(BUILD_DIR)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++17 -I$(PROJECT) $(filter %.cc,$^) -o "$@"

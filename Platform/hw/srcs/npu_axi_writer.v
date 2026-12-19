@@ -1,5 +1,7 @@
 `timescale 1ns / 1ps
-// AXI writer for C (mode 0: int32, C[m][n] at c_addr + m*ldc + 4*n).
+// AXI writer for C.
+//   mode 0: int32, C[m][n] at c_addr + m*ldc + 4*n
+//   mode 1: int8 after requant, C[m][n] at c_addr + m*ldc + n
 //
 // Columns of C arrive from the MAC array one at a time and are kept in the
 // C buffer, a ring of 2 tiles x 32 columns. A tile is written to memory row
@@ -25,6 +27,13 @@
 //
 // A tile is written only after all its columns have landed (row 0 of the
 // tile needs the last column). The MAC can fill the other tile meanwhile.
+//
+// mode 1: the W walker still reads one accumulator per cycle, but sends it
+// through npu_requant (with its bias/mult/shift from the requant table) and
+// packs 4 results into one word. A row of a tile is then up to 32 bytes =
+// 8 words; its last word may be partial, and WSTRB covers only the real
+// bytes. A word's FIFO slot is reserved when its first byte is issued, so
+// the pipeline never has to stall.
 module npu_axi_writer #(
     parameter MAX_OUTSTANDING = 2     // block design: NUM_WRITE_OUTSTANDING = 2
 ) (
@@ -35,6 +44,14 @@ module npu_axi_writer #(
     input [31:0] ldc,
     input [7:0] rows,               // M, 1..128
     input [12:0] cols,              // N, 1..4096
+    input mode_requant,             // 1: int8 output through npu_requant
+    input per_channel, per_row,     // requant table index: n, m, or 0
+    input [7:0] out_zp, act_min, act_max,
+
+    // requant table read port (one-cycle latency)
+    output [11:0] q_addr,
+    input [31:0] q_bias, q_mult,
+    input [5:0] q_shift,
 
     // MAC side
     input col_start,                // a column starts (enters the MAC)
@@ -66,6 +83,8 @@ module npu_axi_writer #(
     reg [31:0] c_addr_r, ldc_r;
     reg [7:0] rows_r;
     reg [12:0] cols_r;
+    reg mode_r, per_channel_r, per_row_r;
+    reg [7:0] zp_r, min_r, max_r;
 
     // ---- column accounting ----
     reg [12:0] started, landed, freed;
@@ -76,6 +95,12 @@ module npu_axi_writer #(
     function [5:0] tile_width(input [12:0] left);
         tile_width = left > 13'd32 ? 6'd32 : left[5:0];
     endfunction
+    // Words in one row of a tile that is `tw` columns wide.
+    function [5:0] tile_words(input requant, input [5:0] tw);
+        tile_words = requant ? (tw + 6'd3) >> 2 : tw;
+    endfunction
+    // Bytes from one tile to the next: 32 columns of 4 or 1 bytes.
+    wire [31:0] tile_step = mode_r ? 32'd32 : 32'd128;
 
     // ---- AW walker ----
     reg aw_active;
@@ -104,36 +129,41 @@ module npu_axi_writer #(
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             c_addr_r <= 0; ldc_r <= 0; rows_r <= 0; cols_r <= 0;
+            mode_r <= 0; per_channel_r <= 0; per_row_r <= 0;
+            zp_r <= 0; min_r <= 0; max_r <= 0;
             aw_active <= 0; aw_n0 <= 0; aw_tw <= 0; aw_m <= 0;
             aw_tile_base <= 0; aw_row_addr <= 0; aw_addr <= 0; aw_words_left <= 0;
             awvalid_r <= 0; awlen_r <= 0; aw_burst_r <= 0;
         end else if (start) begin
             c_addr_r <= c_addr; ldc_r <= ldc; rows_r <= rows; cols_r <= cols;
+            mode_r <= mode_requant; per_channel_r <= per_channel;
+            per_row_r <= per_channel && per_row;
+            zp_r <= out_zp; min_r <= act_min; max_r <= act_max;
             aw_active <= 1;
             aw_n0 <= 0;
             aw_tw <= tile_width(cols);
             aw_m <= 0;
             aw_tile_base <= c_addr; aw_row_addr <= c_addr; aw_addr <= c_addr;
-            aw_words_left <= tile_width(cols);
+            aw_words_left <= tile_words(mode_requant, tile_width(cols));
         end else if (aw_fire) begin
             awvalid_r <= 0;
             if (aw_words_left == aw_burst_r) begin
                 // This row of the tile is fully requested.
                 if (aw_m == rows_r - 8'd1) begin
-                    // Tile done: next tile starts 32 columns (128 bytes) later.
+                    // Tile done: next tile starts 32 columns later.
                     aw_m <= 0;
                     aw_n0 <= aw_n0 + 13'd32;
                     aw_tw <= tile_width(cols_r - aw_n0 - 13'd32);
-                    aw_words_left <= tile_width(cols_r - aw_n0 - 13'd32);
-                    aw_tile_base <= aw_tile_base + 32'd128;
-                    aw_row_addr <= aw_tile_base + 32'd128;
-                    aw_addr <= aw_tile_base + 32'd128;
+                    aw_words_left <= tile_words(mode_r, tile_width(cols_r - aw_n0 - 13'd32));
+                    aw_tile_base <= aw_tile_base + tile_step;
+                    aw_row_addr <= aw_tile_base + tile_step;
+                    aw_addr <= aw_tile_base + tile_step;
                     if (aw_tile_end >= {1'b0, cols_r}) aw_active <= 0;
                 end else begin
                     aw_m <= aw_m + 8'd1;
                     aw_row_addr <= aw_row_addr + ldc_r;
                     aw_addr <= aw_row_addr + ldc_r;
-                    aw_words_left <= aw_tw;
+                    aw_words_left <= tile_words(mode_r, aw_tw);
                 end
             end else begin
                 aw_addr <= aw_addr + {24'd0, aw_burst_r, 2'b00};
@@ -169,17 +199,65 @@ module npu_axi_writer #(
     wire [13:0] w_tile_end = {1'b0, w_n0} + {8'd0, w_tw};
     wire w_tile_ready = {1'b0, landed} >= w_tile_end;
 
-    reg [31:0] fifo [0:3];
-    reg [1:0] f_head, f_tail;
-    reg [2:0] f_count;
+    // FIFO of {WSTRB, WDATA}. mode 0 keeps at most 4 words in it (as before);
+    // mode 1 counts reserved words too and may use all 8.
+    reg [35:0] fifo [0:7];
+    reg [2:0] f_head, f_tail;
+    reg [3:0] f_count;
     wire f_pop = w_fire;
-    wire f_push = w_active && w_tile_ready && (f_count < 3'd4 || f_pop);
+
+    // mode 0: one word per accumulator, straight from the buffer
+    wire raw_push = !mode_r && w_active && w_tile_ready && (f_count < 4'd4 || f_pop);
+
+    // mode 1: issue one accumulator into the requant pipeline
+    reg [3:0] inflight;                 // words reserved, not yet in the FIFO
+    wire word_first = w_j[1:0] == 2'd0;
+    wire word_end = w_j[1:0] == 2'd3 || {1'b0, w_j} == w_tw - 6'd1;
+    wire rq_issue = mode_r && w_active && w_tile_ready &&
+                    (!word_first || f_count + inflight < 4'd8);
+    wire advance = mode_r ? rq_issue : raw_push;
 
     assign buf_row = w_m[6:0];
     assign buf_slot = {w_n0[5], w_j};
+    wire [12:0] q_n = w_n0 + {8'd0, w_j};
+    assign q_addr = per_row_r ? {5'd0, w_m[6:0]} : per_channel_r ? q_n[11:0] : 12'd0;
 
-    assign M_AXI_WDATA = fifo[f_head];
-    assign M_AXI_WSTRB = 4'hF;
+    // s0: the accumulator waits one cycle for its table entry
+    reg s0_valid;
+    reg [31:0] s0_acc;
+    reg [2:0] s0_tag;                   // {last byte of the word, byte lane}
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            s0_valid <= 0; s0_acc <= 0; s0_tag <= 0;
+        end else begin
+            s0_valid <= rq_issue;
+            s0_acc <= buf_data;
+            s0_tag <= {word_end, w_j[1:0]};
+        end
+    end
+
+    wire rq_valid;
+    wire [7:0] rq_byte;
+    wire [2:0] rq_tag;
+    npu_requant #(.TAG(3)) u_requant (
+        .clk(clk), .in_valid(s0_valid), .acc(s0_acc),
+        .bias(q_bias), .mult(q_mult), .shift(q_shift),
+        .zp(zp_r), .act_min(min_r), .act_max(max_r), .in_tag(s0_tag),
+        .out_valid(rq_valid), .out_byte(rq_byte), .out_tag(rq_tag)
+    );
+
+    // pack bytes into words
+    reg [31:0] pk_data;
+    reg [3:0] pk_strb;
+    wire [31:0] pk_data_n = pk_data | ({24'd0, rq_byte} << {rq_tag[1:0], 3'b000});
+    wire [3:0] pk_strb_n = pk_strb | (4'd1 << rq_tag[1:0]);
+    wire pk_push = rq_valid && rq_tag[2];
+
+    wire f_push = raw_push || pk_push;
+    wire [35:0] f_in = mode_r ? {pk_strb_n, pk_data_n} : {4'hF, buf_data};
+
+    assign M_AXI_WDATA = fifo[f_head][31:0];
+    assign M_AXI_WSTRB = fifo[f_head][35:32];
     assign M_AXI_WLAST = w_last;
     assign M_AXI_WVALID = f_count != 0 && lq_count != 0;
 
@@ -190,12 +268,14 @@ module npu_axi_writer #(
             lq_head <= 0; lq_tail <= 0; lq_count <= 0; w_beat <= 0;
             started <= 0; landed <= 0; freed <= 0;
             error <= 0;
+            inflight <= 0; pk_data <= 0; pk_strb <= 0;
         end else if (start) begin
             w_active <= 1; w_n0 <= 0; w_tw <= tile_width(cols); w_m <= 0; w_j <= 0;
             f_head <= 0; f_tail <= 0; f_count <= 0;
             lq_head <= 0; lq_tail <= 0; lq_count <= 0; w_beat <= 0;
             started <= 0; landed <= 0; freed <= 0;
             error <= 0;
+            inflight <= 0; pk_data <= 0; pk_strb <= 0;
         end else begin
             if (col_start) started <= started + 13'd1;
             if (col_land) landed <= landed + 13'd1;
@@ -203,11 +283,19 @@ module npu_axi_writer #(
 
             // FIFO
             if (f_push) begin
-                fifo[f_tail] <= buf_data;
-                f_tail <= f_tail + 2'd1;
+                fifo[f_tail] <= f_in;
+                f_tail <= f_tail + 3'd1;
             end
-            if (f_pop) f_head <= f_head + 2'd1;
-            f_count <= f_count + (f_push ? 3'd1 : 3'd0) - (f_pop ? 3'd1 : 3'd0);
+            if (f_pop) f_head <= f_head + 3'd1;
+            f_count <= f_count + (f_push ? 4'd1 : 4'd0) - (f_pop ? 4'd1 : 4'd0);
+
+            // mode 1 packing and word reservations
+            if (rq_valid) begin
+                pk_data <= pk_push ? 32'd0 : pk_data_n;
+                pk_strb <= pk_push ? 4'd0 : pk_strb_n;
+            end
+            inflight <= inflight + (rq_issue && word_first ? 4'd1 : 4'd0)
+                                 - (pk_push ? 4'd1 : 4'd0);
 
             // burst lengths
             if (aw_fire) begin
@@ -224,8 +312,8 @@ module npu_axi_writer #(
             end
             lq_count <= lq_count + (aw_fire ? 3'd1 : 3'd0) - (w_fire && w_last ? 3'd1 : 3'd0);
 
-            // walk (tile, row, word) in the same order as the AW bursts
-            if (f_push) begin
+            // walk (tile, row, column) in the same order as the AW bursts
+            if (advance) begin
                 if ({1'b0, w_j} == w_tw - 6'd1) begin
                     w_j <= 0;
                     if (w_m == rows_r - 8'd1) begin
@@ -245,5 +333,5 @@ module npu_axi_writer #(
     end
 
     assign idle = !aw_active && !awvalid_r && !w_active && f_count == 0 &&
-                  lq_count == 0 && outstanding == 0;
+                  inflight == 0 && lq_count == 0 && outstanding == 0;
 endmodule

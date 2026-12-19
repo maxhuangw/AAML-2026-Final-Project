@@ -98,7 +98,10 @@ module tb_npu_ctrl;
         setup_ok; npu(3, 32'h3000, 4); npu(6, 0, 0); expect_eq(result, 6, "ldc < N*4");
         setup_ok; npu(1, 32'h1000, 0); npu(6, 0, 0); expect_eq(result, 6, "lda < K");
         setup_ok; npu(6, 2, 0); expect_eq(result, 4, "bad mode");
-        npu(6, 1, 0); expect_eq(result, 4, "mode 1 not built yet");
+        // mode 1 checks (they reject, so nothing starts here; tb_npu_vectors
+        // runs real mode 1 STARTs)
+        npu(5, 32'h4002, 32'h7F80_0000); npu(6, 1, 0); expect_eq(result, 3, "mode 1 misaligned table");
+        npu(5, 32'h4000, 32'hFB05_0000); npu(6, 1, 0); expect_eq(result, 6, "mode 1 act_min > act_max");
 
         // SET_OFFSET range: rejected values keep the old ones.
         npu(4, 32'd129, 0); expect_eq(result, 6, "offset 129");

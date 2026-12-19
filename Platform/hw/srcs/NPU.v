@@ -72,9 +72,8 @@ module NPU (
     localparam [31:0] ST_OK = 0, ST_BUSY = 1, ST_BAD_SHAPE = 2, ST_BAD_ALIGN = 3,
                       ST_BAD_OP = 4, ST_BAD_ARG = 6;  // AXI_ERR (5) comes from the engine
     localparam [31:0] POLL_BUSY = 32'h8000_0000;
-    // Modes this hardware implements. mode 1 (requant) is rejected with
-    // BAD_OP until the requant pipeline exists; the driver can fall back.
-    localparam SUPPORTS_REQUANT = 0;
+    // Modes this hardware implements: 0 (raw int32) and 1 (requant to int8).
+    localparam SUPPORTS_REQUANT = 1;
 
     // ---- configuration registers (reset to zero, like the emulator) ----
     reg [31:0] m_r, n_r, k_r;
@@ -206,6 +205,8 @@ module NPU (
         .m(m_r[7:0]), .n(n_r[12:0]), .k(k_r[11:0]),
         .a_addr(a_r), .lda(lda_r), .b_addr(b_r), .ldb(ldb_r), .c_addr(c_r), .ldc(ldc_r),
         .a_off(a_off_r[8:0]), .b_off(b_off_r[8:0]),
+        .quant_addr(quant_r), .quant_flags(flags_r),
+        .out_zp(out_zp_r), .act_min(act_min_r), .act_max(act_max_r),
         .busy(engine_busy), .done(engine_done), .status(engine_status),
         .cyc_load(cyc_load), .cyc_compute(cyc_compute), .cyc_store(cyc_store),
         .M_AXI_AWADDR(M_AXI_AWADDR), .M_AXI_AWLEN(M_AXI_AWLEN), .M_AXI_AWVALID(M_AXI_AWVALID),

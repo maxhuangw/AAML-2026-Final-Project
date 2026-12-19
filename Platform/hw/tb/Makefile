@@ -1,5 +1,8 @@
 # RTL tests. Run: make -C Platform/hw/tb
 #   tb_npu_ctrl, tb_npu_load, tb_npu_gemm  Icarus Verilog unit tests
+#   tb_npu_requant                         the mode 1 requant pipeline, element
+#                                          by element against the emulator
+#                                          (tools/requant_vectors)
 #   tb_npu_vectors                         the real driver's instruction trace,
 #                                          checked bit-exactly against the
 #                                          software emulator (tools/npu_vectors)
@@ -15,13 +18,26 @@ GEN := $(TOOLS)/build/npu_vectors
 VERILATOR ?= $(shell command -v verilator 2>/dev/null)
 
 .PHONY: all clean vectors FORCE
-all: $(TESTS:%=$(BUILD)/%.log) $(BUILD)/tb_npu_vectors.log
+all: $(TESTS:%=$(BUILD)/%.log) $(BUILD)/tb_npu_requant.log $(BUILD)/tb_npu_vectors.log
 
 $(BUILD)/%.vvp: %.v $(SRCS) | $(BUILD)
 	iverilog -g2012 -o $@ $< $(SRCS) $(MODELS)
 
 $(BUILD)/%.log: $(BUILD)/%.vvp
 	vvp -n $< | tee $@
+	@grep -q ": PASS" $@
+
+# ---- requant pipeline ----
+RQGEN := $(TOOLS)/build/requant_vectors
+$(RQGEN): FORCE
+	$(MAKE) -s -C $(TOOLS) build/requant_vectors
+
+$(BUILD)/requant_vectors.txt: $(RQGEN) | $(BUILD)
+	$(RQGEN) $@ 300000
+
+$(BUILD)/tb_npu_requant.log: tb_npu_requant.v ../srcs/npu_requant.v $(BUILD)/requant_vectors.txt
+	iverilog -g2012 -o $(BUILD)/tb_npu_requant.vvp tb_npu_requant.v ../srcs/npu_requant.v
+	vvp -n $(BUILD)/tb_npu_requant.vvp +vec=$(BUILD)/requant_vectors.txt | tee $@
 	@grep -q ": PASS" $@
 
 # ---- emulator-generated vectors ----

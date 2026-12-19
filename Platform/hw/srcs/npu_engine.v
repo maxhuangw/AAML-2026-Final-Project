@@ -1,7 +1,11 @@
 `timescale 1ns / 1ps
 // GEMM engine: the controller that sequences one NPU START.
 //
-//   IDLE --start--> LOAD_A  : reader reads A (M rows x K bytes, stride lda)
+//   IDLE --start--> LOAD_Q  : mode 1 only: reader reads the requant table
+//                             (1, N or M entries of 12 bytes) into
+//                             npu_quant_table
+//        --table done (or mode 0)--> LOAD_A
+//                           : reader reads A (M rows x K bytes, stride lda)
 //                             and every word goes to the A buffer
 //        --A done-> COMPUTE : reader reads B (N rows x K bytes, stride ldb)
 //                             and every word goes to the MAC array, which
@@ -15,6 +19,7 @@
 //
 // Cycle counters (WAIT 2/3/4): load = LOAD_A, compute = COMPUTE (including
 // stalls caused by the writer), store = STORE (the write tail after compute).
+// The table load counts as load.
 module npu_engine (
     input clk,
     input rst_n,
@@ -25,6 +30,9 @@ module npu_engine (
     input [11:0] k,
     input [31:0] a_addr, lda, b_addr, ldb, c_addr, ldc,
     input [8:0] a_off, b_off,
+    input [31:0] quant_addr,
+    input [7:0] quant_flags,        // bit0 per-channel, bit1 per-row
+    input [7:0] out_zp, act_min, act_max,
     output busy,
     output reg done,
     output reg [31:0] status,
@@ -53,10 +61,10 @@ module npu_engine (
     output M_AXI_RREADY
 );
     localparam ROWS = 128;
-    localparam [1:0] IDLE = 2'd0, LOAD_A = 2'd1, COMPUTE = 2'd2, STORE = 2'd3;
+    localparam [2:0] IDLE = 3'd0, LOAD_A = 3'd1, COMPUTE = 3'd2, STORE = 3'd3, LOAD_Q = 3'd4;
     localparam [31:0] ST_OK = 0, ST_AXI_ERR = 5;
 
-    reg [1:0] state;
+    reg [2:0] state;
     reg axi_err;
     reg rd_done_seen;
     // Run parameters captured at start (NPU.v may not change them while busy,
@@ -69,6 +77,7 @@ module npu_engine (
     reg rd_start;
     reg [31:0] rd_base, rd_stride;
     reg [12:0] rd_rows;
+    reg [11:0] rd_row_bytes;
     wire rd_busy, rd_done, rd_error;
     wire out_valid, out_row_last, out_last;
     wire out_ready;
@@ -79,7 +88,7 @@ module npu_engine (
     npu_axi_reader u_reader (
         .clk(clk), .rst_n(rst_n),
         .start(rd_start), .base(rd_base), .stride(rd_stride), .rows(rd_rows),
-        .row_bytes(k_r), .busy(rd_busy), .done(rd_done), .error(rd_error),
+        .row_bytes(rd_row_bytes), .busy(rd_busy), .done(rd_done), .error(rd_error),
         .out_valid(out_valid), .out_ready(out_ready), .out_data(out_data),
         .out_row(out_row), .out_word(out_word), .out_row_last(out_row_last),
         .out_last(out_last),
@@ -94,7 +103,24 @@ module npu_engine (
     wire [8:0] abuf_raddr;
     wire [ROWS*36-1:0] abuf_rdata;
     wire mac_in_ready;
-    assign out_ready = state == LOAD_A ? 1'b1 : (state == COMPUTE && mac_in_ready);
+    assign out_ready = (state == LOAD_A || state == LOAD_Q) ? 1'b1 :
+                       (state == COMPUTE && mac_in_ready);
+
+    // ---- requant table (mode 1) ----
+    // Table entries: per-row M, per-channel N, per-tensor 1.
+    wire per_channel = quant_flags[0];
+    wire per_row = quant_flags[0] && quant_flags[1];
+    wire [12:0] q_entries = per_row ? {5'd0, m} : per_channel ? n : 13'd1;
+    wire [11:0] q_raddr;
+    wire [31:0] q_bias, q_mult;
+    wire [5:0] q_shift;
+
+    npu_quant_table u_qtable (
+        .clk(clk),
+        .we(state == LOAD_Q && out_valid),
+        .waddr(out_row[11:0]), .wfield(out_word[1:0]), .wdata(out_data),
+        .raddr(q_raddr), .bias(q_bias), .mult(q_mult), .shift(q_shift)
+    );
 
     npu_a_buffer #(.ROWS(ROWS)) u_abuf (
         .clk(clk), .a_off(a_off_r),
@@ -134,6 +160,9 @@ module npu_engine (
     npu_axi_writer u_writer (
         .clk(clk), .rst_n(rst_n), .start(wr_start),
         .c_addr(c_addr), .ldc(ldc), .rows(m), .cols(n),
+        .mode_requant(mode_requant), .per_channel(per_channel), .per_row(per_row),
+        .out_zp(out_zp), .act_min(act_min), .act_max(act_max),
+        .q_addr(q_raddr), .q_bias(q_bias), .q_mult(q_mult), .q_shift(q_shift),
         .col_start(col_start), .col_land(col_valid), .col_start_ok(col_start_ok),
         .buf_row(cbuf_row), .buf_slot(cbuf_slot), .buf_data(cbuf_data),
         .idle(wr_idle), .error(wr_error),
@@ -149,7 +178,7 @@ module npu_engine (
         if (!rst_n) begin
             state <= IDLE; axi_err <= 0; rd_done_seen <= 0;
             k_r <= 0; a_off_r <= 0; b_off_r <= 0;
-            rd_start <= 0; rd_base <= 0; rd_stride <= 0; rd_rows <= 0;
+            rd_start <= 0; rd_base <= 0; rd_stride <= 0; rd_rows <= 0; rd_row_bytes <= 0;
             wr_start <= 0;
             done <= 0; status <= ST_OK;
             cyc_load <= 0; cyc_compute <= 0; cyc_store <= 0;
@@ -160,12 +189,30 @@ module npu_engine (
             case (state)
                 IDLE: if (start) begin
                     k_r <= k; a_off_r <= a_off; b_off_r <= b_off;
-                    rd_base <= a_addr; rd_stride <= lda; rd_rows <= {5'd0, m};
+                    if (mode_requant) begin
+                        // table: one 12-byte row per entry
+                        rd_base <= quant_addr; rd_stride <= 32'd12; rd_rows <= q_entries;
+                        rd_row_bytes <= 12'd12;
+                        state <= LOAD_Q;
+                    end else begin
+                        rd_base <= a_addr; rd_stride <= lda; rd_rows <= {5'd0, m};
+                        rd_row_bytes <= k;
+                        state <= LOAD_A;
+                    end
                     rd_start <= 1;
                     wr_start <= 1;
                     axi_err <= 0;
                     cyc_load <= 0; cyc_compute <= 0; cyc_store <= 0;
-                    state <= LOAD_A;
+                end
+                LOAD_Q: begin
+                    cyc_load <= cyc_load + 1;
+                    if (rd_done) begin
+                        if (rd_error) axi_err <= 1;
+                        rd_base <= a_addr; rd_stride <= lda; rd_rows <= {5'd0, m};
+                        rd_row_bytes <= k_r;
+                        rd_start <= 1;
+                        state <= LOAD_A;
+                    end
                 end
                 LOAD_A: begin
                     cyc_load <= cyc_load + 1;
