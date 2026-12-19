@@ -20,9 +20,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install Icarus Verilog
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq iverilog
-      - name: RTL testbenches
+      - name: Install Icarus Verilog and Verilator
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq iverilog verilator
+      - name: RTL testbenches (unit tests + driver trace vs emulator)
         run: make -C Platform/hw/tb
 
   notify:
