@@ -66,9 +66,14 @@ module npu_axi_reader #(
     reg [8:0] burst_words_r;    // 1..256
     reg [2:0] outstanding;
 
-    // min(words left in row, 256, words before the next 4 KiB boundary)
-    wire [10:0] page_words = 11'd1024 - {1'b0, ar_addr[11:2]};
-    wire [10:0] lim0 = ar_words_left > 10'd256 ? 11'd256 : {1'b0, ar_words_left};
+    // min(words left in row, 256, words before the next 4 KiB boundary).
+    // In the START cycle the first burst is sized from the inputs, so ARVALID
+    // rises on the next cycle instead of two cycles later.
+    wire start_go = start && !busy;
+    wire [31:0] a_now = start_go ? base : ar_addr;
+    wire [9:0] wl_now = start_go ? wpr_in : ar_words_left;
+    wire [10:0] page_words = 11'd1024 - {1'b0, a_now[11:2]};
+    wire [10:0] lim0 = wl_now > 10'd256 ? 11'd256 : {1'b0, wl_now};
     wire [10:0] lim = lim0 > page_words ? page_words : lim0;
 
     wire ar_fire = arvalid_r && M_AXI_ARREADY;
@@ -84,12 +89,15 @@ module npu_axi_reader #(
             ar_active <= 0; ar_row_addr <= 0; ar_addr <= 0;
             ar_words_left <= 0; ar_rows_left <= 0;
             arvalid_r <= 0; arlen_r <= 0; burst_words_r <= 0;
-        end else if (start && !busy) begin
+        end else if (start_go) begin
             ar_active <= 1;
             ar_row_addr <= base;
             ar_addr <= base;
             ar_words_left <= wpr_in;
             ar_rows_left <= rows;
+            arvalid_r <= 1;                 // first burst goes out next cycle
+            arlen_r <= lim[7:0] - 8'd1;
+            burst_words_r <= lim[8:0];
         end else if (ar_fire) begin
             arvalid_r <= 0;
             if (ar_words_left == {1'b0, burst_words_r}) begin
