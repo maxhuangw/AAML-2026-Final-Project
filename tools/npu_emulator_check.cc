@@ -3,6 +3,7 @@
 // with USE_SOFTWARE_CFU := 1. Expected values come from TFLM's own reference
 // kernels, so passing here means "the contract in docs/npu-isa.md reproduces
 // TFLM" for the FC and BMM mappings described there.
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -293,7 +294,24 @@ void CheckFullyConnectedDriver() {
   EXPECT(aaml::NpuGemmInt8(input.data() + 1, weights.data() + 1, bias.data(),
                            m, n, k, params, got.data()),
          "FC driver rejected tiled input");
-  EXPECT(got == want, "FC driver mismatch vs TFLM");
+  EXPECT(got == want, "FC mode 1 driver mismatch vs TFLM");
+  std::fill(got.begin(), got.end(), 0);
+  EXPECT(aaml::NpuGemmInt8(input.data() + 1, weights.data() + 1, bias.data(),
+                           m, n, k, params, got.data(), false),
+         "FC RAW_I32 driver rejected tiled input");
+  EXPECT(got == want, "FC RAW_I32 driver mismatch vs TFLM");
+  std::vector<int8_t> rhs_k_by_n(k * n);
+  for (int depth = 0; depth < k; ++depth) {
+    for (int col = 0; col < n; ++col) {
+      rhs_k_by_n[depth * n + col] = weights[1 + col * k + depth];
+    }
+  }
+  std::fill(got.begin(), got.end(), 0);
+  EXPECT(aaml::NpuGemmInt8(input.data() + 1, rhs_k_by_n.data(), bias.data(),
+                           m, n, k, params, got.data(), true,
+                           aaml::GemmRhsLayout::kRowsOfN),
+         "Fused RHS packing rejected tiled input");
+  EXPECT(got == want, "Fused RHS packing mismatch vs TFLM");
 }
 
 void CheckRequantMultiply() {
@@ -363,6 +381,7 @@ int main() {
   CheckFullyConnectedTransposed(125, 160, 512);  // V projection written as Vᵀ
   CheckFullyConnectedDriver();
   CheckBatchMatMul(125, 125, 64);       // Q x Kᵀ, one head
+  CheckBatchMatMul(64, 125, 125);       // Aligned INT8 output stride
   CheckBatchMatMul(125, 64, 125);       // P x V, one head
   CheckErrors();
   if (failures) {

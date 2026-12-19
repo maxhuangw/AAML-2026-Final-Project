@@ -393,14 +393,7 @@ TfLiteStatus BatchMatMulPrepare(TfLiteContext* context, TfLiteNode* node) {
   return status;
 }
 
-TfLiteStatus EvalInt8(TfLiteContext* context, const OpData& data,
-                      const RuntimeShape& lhs_shape,
-                      const TfLiteEvalTensor& lhs,
-                      const RuntimeShape& rhs_shape,
-                      const TfLiteEvalTensor& rhs,
-                      const RuntimeShape& output_shape,
-                      TfLiteEvalTensor* output) {
-  TF_LITE_ENSURE(context, data.quantization != nullptr);
+FullyConnectedParams MakeInt8Params(const OpData& data) {
   // Reuse params struct from FullyConnected Op.
   FullyConnectedParams op_params;
   op_params.input_offset = -data.quantization->lhs_zero_point;
@@ -413,6 +406,59 @@ TfLiteStatus EvalInt8(TfLiteContext* context, const OpData& data,
   op_params.quantized_activation_max = data.quantization->output_activation_max;
   op_params.lhs_cacheable = data.lhs_is_constant_tensor;
   op_params.rhs_cacheable = data.rhs_is_constant_tensor;
+
+  return op_params;
+}
+
+// Fuse transpose with mandatory DMA padding for products such as attention
+// P x V. Aligned K, broadcast cases, and NPU failures use the existing path.
+bool TryBatchMatMulWithPackedRhs(const OpData& data,
+                                const TfLiteEvalTensor& lhs,
+                                const TfLiteEvalTensor& rhs,
+                                const RuntimeShape& lhs_shape,
+                                const RuntimeShape& rhs_shape,
+                                TfLiteEvalTensor* output) {
+  const int rank = lhs_shape.DimensionsCount();
+  if (rank < 2 || rank != rhs_shape.DimensionsCount()) return false;
+  for (int axis = 0; axis < rank - 2; ++axis) {
+    if (lhs_shape.Dims(axis) != rhs_shape.Dims(axis)) return false;
+  }
+
+  const int m = lhs_shape.Dims(rank - 2);
+  const int k = lhs_shape.Dims(rank - 1);
+  const int n = rhs_shape.Dims(rank - 1);
+  if (m <= 0 || k <= 0 || n <= 0 || (k % 4) == 0 ||
+      k != rhs_shape.Dims(rank - 2)) {
+    return false;
+  }
+  const size_t lhs_matrix_size = static_cast<size_t>(m) * k;
+  const size_t rhs_matrix_size = static_cast<size_t>(k) * n;
+  const size_t output_matrix_size = static_cast<size_t>(m) * n;
+  const size_t batches = lhs_shape.FlatSize() / lhs_matrix_size;
+  const FullyConnectedParams params = MakeInt8Params(data);
+  const int8_t* a = tflite::micro::GetTensorData<int8_t>(&lhs);
+  const int8_t* b = tflite::micro::GetTensorData<int8_t>(&rhs);
+  int8_t* c = tflite::micro::GetTensorData<int8_t>(output);
+  for (size_t batch = 0; batch < batches; ++batch) {
+    if (!aaml::NpuGemmInt8(a + batch * lhs_matrix_size,
+                           b + batch * rhs_matrix_size, nullptr, m, n, k,
+                           params, c + batch * output_matrix_size, true,
+                           aaml::GemmRhsLayout::kRowsOfN)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+TfLiteStatus EvalInt8(TfLiteContext* context, const OpData& data,
+                      const RuntimeShape& lhs_shape,
+                      const TfLiteEvalTensor& lhs,
+                      const RuntimeShape& rhs_shape,
+                      const TfLiteEvalTensor& rhs,
+                      const RuntimeShape& output_shape,
+                      TfLiteEvalTensor* output) {
+  TF_LITE_ENSURE(context, data.quantization != nullptr);
+  const FullyConnectedParams op_params = MakeInt8Params(data);
 
   // Note we pass RHS args first, LHS args second. See note for Eval.
   reference_ops::BatchMatMul<int8_t, int32_t>(
@@ -475,6 +521,14 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
 
   bool adj_y = op_context.params->adj_y;
   bool adj_x = op_context.params->adj_x;
+
+  if (lhs->type == kTfLiteInt8 && rhs->type == kTfLiteInt8 &&
+      output->type == kTfLiteInt8 && !adj_x && !adj_y &&
+      !op_data->rhs_is_constant_tensor && op_data->quantization &&
+      TryBatchMatMulWithPackedRhs(*op_data, *lhs, *rhs, orig_lhs_shape,
+                                 orig_rhs_shape, output)) {
+    return kTfLiteOk;
+  }
 
   // Compress BatchMatMul when third from last RHS dimension is one.
   int32_t rhs_dims_count = orig_rhs_shape.DimensionsCount();
