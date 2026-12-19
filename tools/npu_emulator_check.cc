@@ -12,6 +12,7 @@
 
 #include "gemm_reference.h"
 #include "npu_emulator.h"
+#include "npu_gemm.h"
 #include "npu_isa.h"
 #include "software_cfu.h"
 #include "tensorflow/lite/kernels/internal/common.h"
@@ -246,6 +247,12 @@ void CheckBatchMatMul(int rows, int cols, int k) {
       p, Shape({1, rows, k}), lhs.data(), Shape({1, k, cols}),
       rhs.data(), Shape({1, cols, rows}), want.data());
 
+  std::vector<int8_t> driver_output(want.size());
+  EXPECT(aaml::NpuGemmInt8(rhs.data(), lhs.data(), nullptr, cols, rows, k,
+                           p, driver_output.data()),
+         "BMM driver rejected rows=%d cols=%d K=%d", rows, cols, k);
+  EXPECT(driver_output == want, "BMM driver mismatch vs TFLM");
+
   // K = 125 rows are not 4-byte aligned: repack to a stride of 128.
   const int ld = RoundUp4(k), ldc = RoundUp4(rows);
   auto ap = Pad(rhs.data(), cols, k, ld), bp = Pad(lhs.data(), rows, k, ld);
@@ -258,6 +265,35 @@ void CheckBatchMatMul(int rows, int cols, int k) {
   for (int j = 0; j < cols; ++j)
     for (int i = 0; i < rows; ++i) bad += c[(size_t)j * ldc + i] != want[(size_t)j * rows + i];
   EXPECT(bad == 0, "BMM rows=%d cols=%d K=%d: %d mismatches vs TFLM", rows, cols, k, bad);
+}
+
+void CheckFullyConnectedDriver() {
+  // Exercise unaligned bases, both tile boundaries and per-output bias.
+  constexpr int m = 129;
+  constexpr int n = 131;
+  constexpr int k = 7;
+  std::vector<int8_t> input(m * k + 1), weights(n * k + 1);
+  Fill(input);
+  Fill(weights);
+  std::vector<int32_t> bias(n);
+  for (int32_t& value : bias) value = RandInt(-1000, 1000);
+
+  tflite::FullyConnectedParams params{};
+  params.input_offset = -19;
+  params.weights_offset = 43;
+  params.output_offset = 22;
+  params.output_multiplier = 1 << 30;
+  params.output_shift = -7;
+  params.quantized_activation_min = -100;
+  params.quantized_activation_max = 99;
+  std::vector<int8_t> want(m * n), got(want.size());
+  tflite::reference_integer_ops::FullyConnected(
+      params, Shape({m, k}), input.data() + 1, Shape({n, k}),
+      weights.data() + 1, Shape({n}), bias.data(), Shape({m, n}), want.data());
+  EXPECT(aaml::NpuGemmInt8(input.data() + 1, weights.data() + 1, bias.data(),
+                           m, n, k, params, got.data()),
+         "FC driver rejected tiled input");
+  EXPECT(got == want, "FC driver mismatch vs TFLM");
 }
 
 void CheckRequantMultiply() {
@@ -325,6 +361,7 @@ int main() {
   CheckFullyConnected(125, 96, 512);    // projection (column subset)
   CheckFullyConnected(13, 40, 2048);    // FFN down
   CheckFullyConnectedTransposed(125, 160, 512);  // V projection written as Vᵀ
+  CheckFullyConnectedDriver();
   CheckBatchMatMul(125, 125, 64);       // Q x Kᵀ, one head
   CheckBatchMatMul(125, 64, 125);       // P x V, one head
   CheckErrors();

@@ -29,11 +29,17 @@ make -C Platform sw_build
 ## 實作入口
 
 - 硬體從 [NPU.v](Platform/hw/srcs/NPU.v) 開始。先用 [GEMM 介面](docs/gemm-interface.md) 的小矩陣驗證正負值、尾塊與整個 K 的累加。
-- 軟體的 CPU 參考在 [gemm_reference.h](Platform/sw/project/gemm_reference.h) 與 [gemm_reference.cc](Platform/sw/project/gemm_reference.cc)。等雙方確認實體格式後，透過共用呼叫層將 FC、BMM 的 INT8 路徑接到 NPU。
+- 軟體的 CPU 參考在 [gemm_reference.h](Platform/sw/project/gemm_reference.h) 與 [gemm_reference.cc](Platform/sw/project/gemm_reference.cc)。FC、BMM 的 INT8 路徑共用 [NPU driver](Platform/sw/project/npu_gemm.cc)。Driver 依 v1 合約處理 packing、cache 維護和 INT32 累加，CPU 沿用 TFLM 的 bias 與 requantization。
 - TFLM 的實作補丁放在 [Platform/sw/tflm_patches](Platform/sw/tflm_patches/)。每次整合要驗證真正執行的 INT8 dispatch 和原 runner 的輸出。
 
 [官方專案規格](https://nycu-caslab.github.io/AAML2026/project/final_project.html)
 
 ## Additional Comment
 
-目前採用官方預設 BERT 模型。GEMM 參考程式用於軟硬體比對，平台的推論仍使用模板的 TFLM 路徑。
+目前採用官方預設 BERT 模型。開發軟體時可用以下指令建置 emulator 版，與硬體版使用不同的建置目錄。
+
+```sh
+make -C Platform/sw PROJECT_CONFIG=project.mk.example USE_SOFTWARE_CFU=1 BUILD_DIR="$PWD/Platform/build/sw-emulator"
+```
+
+硬體版用 `USE_SOFTWARE_CFU=0`，需要支援 v1 GEMM 指令的 NPU。遇到不支援的尺寸或 NPU 回傳錯誤時，kernel 會重新用原本的 TFLM 參考實作計算。

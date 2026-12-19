@@ -21,7 +21,7 @@ USE_SOFTWARE_CFU ?= 0
 APP_EXTRA_SRCS ?=
 APP_DEFINES ?=
 
-override TFLM_MODEL_ENABLED := 0
+override TFLM_MODEL_ENABLED := 1
 ifneq ($(strip $(MODEL_FILE)$(MODEL_PROFILE)),)
 ifeq ($(strip $(MODEL_FILE)),)
 $(error MODEL_FILE and MODEL_PROFILE must be specified together)
@@ -86,7 +86,8 @@ INCLUDES := -I. -I$(APP_SRC_DIR) -I$(PROJECT_SRC_DIR) -I$(GEN_DIR) -I$(MICRO_SRC
             -I$(MICRO_SRC_DIR)/third_party/ruy
 
 ALL_APP_CC_SRCS := main.cc $(sort $(shell find $(APP_SRC_DIR) $(PROJECT_SRC_DIR) -name "*.cc" 2>/dev/null) $(APP_EXTRA_SRCS))
-MODEL_APP_CC_SRCS := $(APP_SRC_DIR)/model_io.cc $(APP_SRC_DIR)/tflm_runner.cc $(PROJECT_SRC_DIR)/tflm_ops.cc
+MODEL_APP_CC_SRCS := $(APP_SRC_DIR)/model_io.cc $(APP_SRC_DIR)/tflm_runner.cc \
+                     $(PROJECT_SRC_DIR)/tflm_ops.cc $(PROJECT_SRC_DIR)/npu_gemm.cc
 
 ifeq ($(TFLM_MODEL_ENABLED),1)
 APP_CC_SRCS := $(sort $(ALL_APP_CC_SRCS) $(MODEL_PROFILE_SRC))
