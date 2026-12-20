@@ -1,0 +1,613 @@
+#include "layernorm_fusion.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+
+#include "tensorflow/lite/c/builtin_op_data.h"
+#include "tensorflow/lite/kernels/internal/common.h"
+#include "tensorflow/lite/kernels/internal/cppmath.h"
+#include "tensorflow/lite/kernels/internal/max.h"
+#include "tensorflow/lite/kernels/internal/min.h"
+#include "tensorflow/lite/kernels/internal/reference/integer_ops/add.h"
+#include "tensorflow/lite/kernels/internal/reference/integer_ops/mul.h"
+#include "tensorflow/lite/kernels/internal/reference/sub.h"
+#include "tensorflow/lite/kernels/internal/types.h"
+#include "tensorflow/lite/micro/kernels/add.h"
+#include "tensorflow/lite/micro/kernels/kernel_util.h"
+#include "tensorflow/lite/micro/kernels/mul.h"
+#include "tensorflow/lite/micro/kernels/reduce.h"
+#include "tensorflow/lite/micro/kernels/sub.h"
+#include "tensorflow/lite/micro/micro_context.h"
+
+namespace aaml {
+namespace {
+
+using tflite::ArithmeticParams;
+
+enum Kind { kMean, kSquaredDifference, kAdd, kRsqrt, kMul, kSub, kKinds };
+
+// Position of an op inside a matched chain; see layernorm_fusion.h.
+enum Role {
+  kNone = -1,
+  kMeanX = 0,   // m = MEAN(x): computes m (own output) and v2 for every row
+  kSqDiff,      // skipped
+  kMeanD,       // skipped
+  kAddEps,      // writes the staged v2 into its own output
+  kRsqrtV2,     // runs unchanged
+  kMulGamma,    // computes y for every row into the staging buffer
+  kMulX,        // skipped
+  kMulM,        // skipped
+  kSubBeta,     // skipped
+  kAddOut,      // copies y into its own output
+  kRoles
+};
+
+// Mirrors the private OpData of squared_difference.cc.
+struct SquaredDifferenceOpData {
+  bool requires_broadcast;
+  ArithmeticParams arithmetic_params;
+};
+
+constexpr int kMaxEntries = 512;
+constexpr int kMaxRows = 512;
+constexpr int kMaxElements = 128 * 512;
+
+struct Entry {
+  TfLiteNode* node;
+  Kind kind;
+  int in0, in1, out;
+  bool in0_const, in1_const;
+  int chain;  // -1 when not part of a fused chain
+  Role role;
+};
+
+struct Chain {
+  int entry[kRoles];
+  int rows, depth;
+};
+
+TfLiteRegistration g_original[kKinds];
+Entry g_entries[kMaxEntries];
+int g_entry_count = 0;
+bool g_resolved = false;
+bool g_enabled = true;
+LayerNormTraceFn g_trace = nullptr;
+Chain g_chains[kMaxEntries / kRoles];
+int g_chain_count = 0;
+int g_cursor = 0;
+
+// State handed from one op of the running chain to the next.
+int g_active_chain = -1;
+int g_stage = -1;
+int8_t g_v2[kMaxRows];
+int8_t g_y[kMaxElements];
+
+const TfLiteEvalTensor* Eval(TfLiteContext* context, int index) {
+  return context->GetEvalTensor(context, index);
+}
+
+int FlatSize(const TfLiteEvalTensor* t) {
+  int n = 1;
+  for (int i = 0; i < t->dims->size; ++i) n *= t->dims->data[i];
+  return n;
+}
+
+bool IsInt8(const TfLiteEvalTensor* t) {
+  return t != nullptr && t->type == kTfLiteInt8;
+}
+
+bool InputIsConst(TfLiteContext* context, TfLiteNode* node, int i) {
+  tflite::MicroContext* micro_context = tflite::GetMicroContext(context);
+  TfLiteTensor* t = micro_context->AllocateTempInputTensor(node, i);
+  if (t == nullptr) return false;
+  const bool result = t->allocation_type == kTfLiteMmapRo;
+  micro_context->DeallocateTempTfLiteTensor(t);
+  return result;
+}
+
+// ---- Per-element arithmetic, taken from each original kernel. ----
+
+ArithmeticParams AddParams(const tflite::OpDataAdd* d) {
+  ArithmeticParams p = {};
+  p.left_shift = d->left_shift;
+  p.input1_offset = d->input1_offset;
+  p.input1_multiplier = d->input1_multiplier;
+  p.input1_shift = d->input1_shift;
+  p.input2_offset = d->input2_offset;
+  p.input2_multiplier = d->input2_multiplier;
+  p.input2_shift = d->input2_shift;
+  p.output_offset = d->output_offset;
+  p.output_multiplier = d->output_multiplier;
+  p.output_shift = d->output_shift;
+  tflite::SetActivationParams(d->output_activation_min,
+                              d->output_activation_max, &p);
+  return p;
+}
+
+ArithmeticParams SubParams(const tflite::OpDataSub* d) {
+  ArithmeticParams p = {};
+  p.left_shift = d->left_shift;
+  p.input1_offset = d->input1_offset;
+  p.input1_multiplier = d->input1_multiplier;
+  p.input1_shift = d->input1_shift;
+  p.input2_offset = d->input2_offset;
+  p.input2_multiplier = d->input2_multiplier;
+  p.input2_shift = d->input2_shift;
+  p.output_offset = d->output_offset;
+  p.output_multiplier = d->output_multiplier;
+  p.output_shift = d->output_shift;
+  tflite::SetActivationParams(d->output_activation_min,
+                              d->output_activation_max, &p);
+  return p;
+}
+
+ArithmeticParams MulParams(const tflite::OpDataMul* d) {
+  ArithmeticParams p = {};
+  p.quantized_activation_min = d->output_activation_min;
+  p.quantized_activation_max = d->output_activation_max;
+  p.input1_offset = -d->input1_zero_point;
+  p.input2_offset = -d->input2_zero_point;
+  p.output_offset = d->output_zero_point;
+  p.output_multiplier = d->output_multiplier;
+  p.output_shift = d->output_shift;
+  return p;
+}
+
+inline int8_t Add(int8_t x, int8_t y, const ArithmeticParams& p) {
+  return tflite::reference_integer_ops::AddFunc(x, y, p);
+}
+
+inline int8_t Mul(int8_t x, int8_t y, const ArithmeticParams& p) {
+  int8_t out;
+  tflite::reference_integer_ops::MulElementwise(1, p, &x, &y, &out);
+  return out;
+}
+
+inline int8_t Sub(int8_t x, int8_t y, const ArithmeticParams& p) {
+  int8_t out;
+  tflite::reference_ops::SubElementwise(1, p, &x, &y, &out);
+  return out;
+}
+
+// squared_difference.cc, SquaredDifference(int8_t, int8_t, params).
+inline int8_t SquaredDifference(int8_t x, int8_t y,
+                                const ArithmeticParams& params) {
+  const int32_t input1_val = params.input1_offset + x;
+  const int32_t input2_val = params.input2_offset + y;
+  const int32_t shifted_input1_val = input1_val * (1 << params.left_shift);
+  const int32_t shifted_input2_val = input2_val * (1 << params.left_shift);
+  const int32_t scaled_input1_val =
+      tflite::MultiplyByQuantizedMultiplierSmallerThanOneExp(
+          shifted_input1_val, params.input1_multiplier, params.input1_shift);
+  const int32_t scaled_input2_val =
+      tflite::MultiplyByQuantizedMultiplierSmallerThanOneExp(
+          shifted_input2_val, params.input2_multiplier, params.input2_shift);
+  const int32_t raw_diff = scaled_input1_val - scaled_input2_val;
+  const int32_t squared_raw_diff = raw_diff * raw_diff;
+  const int32_t raw_output =
+      tflite::MultiplyByQuantizedMultiplierSmallerThanOneExp(
+          squared_raw_diff, params.output_multiplier, params.output_shift) +
+      params.output_offset;
+  const int32_t clamped_output =
+      std::min(params.quantized_activation_max,
+               std::max(params.quantized_activation_min, raw_output));
+  return static_cast<int8_t>(clamped_output);
+}
+
+// reference_ops::QuantizedMeanOrSum (compute_sum = false) for one output.
+inline int8_t MeanOfRow(const tflite::OpDataReduce* d, int32_t sum,
+                        int count) {
+  const float scale = d->input_scale / d->output_scale;
+  const float bias = -d->input_zp * scale;
+  float float_mean = static_cast<float>(sum) / static_cast<float>(count);
+  float result = tflite::TfLiteMin(
+      tflite::TfLiteRound(float_mean * scale + bias) + d->output_zp,
+      static_cast<float>(std::numeric_limits<int8_t>::max()));
+  result = tflite::TfLiteMax(
+      result, static_cast<float>(std::numeric_limits<int8_t>::min()));
+  return static_cast<int8_t>(result);
+}
+
+// ---- Chain detection. ----
+
+int ProducerOf(int tensor) {
+  for (int i = 0; i < g_entry_count; ++i) {
+    if (g_entries[i].out == tensor) return i;
+  }
+  return -1;
+}
+
+// True when only the listed entries read `tensor`.
+bool OnlyReadBy(int tensor, const int* readers, int n) {
+  for (int i = 0; i < g_entry_count; ++i) {
+    const Entry& e = g_entries[i];
+    if (e.in0 != tensor && e.in1 != tensor) continue;
+    bool listed = false;
+    for (int k = 0; k < n; ++k) listed |= (readers[k] == i);
+    if (!listed) return false;
+  }
+  return true;
+}
+
+// Finds the single entry of `kind` that reads `a` (and `b` when b >= 0).
+int ReaderOf(Kind kind, int a, int b) {
+  int found = -1;
+  for (int i = 0; i < g_entry_count; ++i) {
+    const Entry& e = g_entries[i];
+    if (e.kind != kind) continue;
+    const bool hit = (b < 0) ? (e.in0 == a)
+                             : ((e.in0 == a && e.in1 == b));
+    if (!hit) continue;
+    if (found >= 0) return -2;
+    found = i;
+  }
+  return found;
+}
+
+bool MatchChain(TfLiteContext* context, int first, Chain* c) {
+  const Entry& e0 = g_entries[first];
+  if (e0.kind != kMean || e0.in0_const || !e0.in1_const) return false;
+  const int x = e0.in0, m = e0.out;
+  int* id = c->entry;
+  id[kMeanX] = first;
+  id[kSqDiff] = ReaderOf(kSquaredDifference, x, m);
+  if (id[kSqDiff] < 0) return false;
+  const int d = g_entries[id[kSqDiff]].out;
+  id[kMeanD] = ReaderOf(kMean, d, -1);
+  if (id[kMeanD] < 0 || !g_entries[id[kMeanD]].in1_const) return false;
+  const int v = g_entries[id[kMeanD]].out;
+  id[kAddEps] = ReaderOf(kAdd, v, -1);
+  if (id[kAddEps] < 0 || !g_entries[id[kAddEps]].in1_const) return false;
+  const int eps = g_entries[id[kAddEps]].in1, v2 = g_entries[id[kAddEps]].out;
+  id[kRsqrtV2] = ReaderOf(kRsqrt, v2, -1);
+  if (id[kRsqrtV2] < 0) return false;
+  const int rs = g_entries[id[kRsqrtV2]].out;
+  id[kMulGamma] = ReaderOf(kMul, rs, -1);
+  if (id[kMulGamma] < 0 || !g_entries[id[kMulGamma]].in1_const) return false;
+  const int gamma = g_entries[id[kMulGamma]].in1;
+  const int s = g_entries[id[kMulGamma]].out;
+  id[kMulX] = ReaderOf(kMul, x, s);
+  id[kMulM] = ReaderOf(kMul, m, s);
+  if (id[kMulX] < 0 || id[kMulM] < 0) return false;
+  const int a = g_entries[id[kMulX]].out, b = g_entries[id[kMulM]].out;
+  id[kSubBeta] = -1;
+  for (int i = 0; i < g_entry_count; ++i) {
+    const Entry& e = g_entries[i];
+    if (e.kind == kSub && e.in1 == b && e.in0_const) {
+      if (id[kSubBeta] >= 0) return false;
+      id[kSubBeta] = i;
+    }
+  }
+  if (id[kSubBeta] < 0) return false;
+  const int beta = g_entries[id[kSubBeta]].in0, cc = g_entries[id[kSubBeta]].out;
+  id[kAddOut] = ReaderOf(kAdd, a, cc);
+  if (id[kAddOut] < 0) return false;
+  const int y = g_entries[id[kAddOut]].out;
+
+  // Execution order must follow the chain, and every skipped tensor must stay
+  // private to it (none of them is ever written).
+  if (!(id[kMeanX] < id[kSqDiff] && id[kSqDiff] < id[kMeanD] &&
+        id[kMeanD] < id[kAddEps] && id[kAddEps] < id[kRsqrtV2] &&
+        id[kRsqrtV2] < id[kMulGamma] && id[kMulGamma] < id[kMulX] &&
+        id[kMulX] < id[kMulM] && id[kMulM] < id[kSubBeta] &&
+        id[kSubBeta] < id[kAddOut])) {
+    return false;
+  }
+  {
+    int r[] = {id[kMeanD]};
+    if (!OnlyReadBy(d, r, 1)) return false;
+  }
+  {
+    int r[] = {id[kAddEps]};
+    if (!OnlyReadBy(v, r, 1)) return false;
+  }
+  {
+    int r[] = {id[kMulX], id[kMulM]};
+    if (!OnlyReadBy(s, r, 2)) return false;
+  }
+  {
+    int r[] = {id[kAddOut]};
+    if (!OnlyReadBy(a, r, 1) || !OnlyReadBy(cc, r, 1)) return false;
+  }
+  {
+    int r[] = {id[kSubBeta]};
+    if (!OnlyReadBy(b, r, 1)) return false;
+  }
+  // m is read again (by MUL m*s) after the ops that are skipped; it is
+  // written for real, so other readers are fine. Same for v2 and rs.
+  if (ProducerOf(x) == id[kAddOut]) return false;
+
+  // Shapes and types.
+  const TfLiteEvalTensor* tx = Eval(context, x);
+  if (!IsInt8(tx) || tx->dims->size < 1) return false;
+  const int depth = tx->dims->data[tx->dims->size - 1];
+  const int total = FlatSize(tx);
+  if (depth <= 0 || total % depth != 0) return false;
+  const int rows = total / depth;
+  if (rows > kMaxRows || total > kMaxElements) return false;
+  const int row_tensors[] = {m, v, v2, rs};
+  for (int t : row_tensors) {
+    const TfLiteEvalTensor* e = Eval(context, t);
+    if (!IsInt8(e) || FlatSize(e) != rows || e->dims->size < 1 ||
+        e->dims->data[e->dims->size - 1] != 1) {
+      return false;
+    }
+  }
+  const int full_tensors[] = {d, s, a, b, cc, y};
+  for (int t : full_tensors) {
+    const TfLiteEvalTensor* e = Eval(context, t);
+    if (!IsInt8(e) || FlatSize(e) != total) return false;
+  }
+  const TfLiteEvalTensor* tg = Eval(context, gamma);
+  const TfLiteEvalTensor* tb = Eval(context, beta);
+  const TfLiteEvalTensor* te = Eval(context, eps);
+  if (!IsInt8(tg) || !IsInt8(tb) || !IsInt8(te) || FlatSize(tg) != depth ||
+      FlatSize(tb) != depth || FlatSize(te) != 1) {
+    return false;
+  }
+
+  // Both MEANs reduce the last axis only and keep it.
+  const int means[] = {id[kMeanX], id[kMeanD]};
+  for (int k : means) {
+    TfLiteNode* node = g_entries[k].node;
+    const TfLiteEvalTensor* axis = Eval(context, g_entries[k].in1);
+    const auto* params =
+        static_cast<const TfLiteReducerParams*>(node->builtin_data);
+    if (axis == nullptr || axis->type != kTfLiteInt32 || FlatSize(axis) != 1 ||
+        params == nullptr || !params->keep_dims) {
+      return false;
+    }
+    const int a0 = axis->data.i32[0];
+    const int nd = Eval(context, g_entries[k].in0)->dims->size;
+    if (a0 != nd - 1 && a0 != -1) return false;
+    // The fused MEAN reproduces only the requantizing branch.
+    const auto* od =
+        static_cast<const tflite::OpDataReduce*>(node->user_data);
+    if (od->input_zp == od->output_zp && od->input_scale == od->output_scale) {
+      return false;
+    }
+  }
+  // Broadcast MUL/SUB/ADD must not carry a fused activation we do not model:
+  // the activation range is taken from each op's own OpData, so any value
+  // is reproduced. Nothing else to check.
+  c->rows = rows;
+  c->depth = depth;
+  return true;
+}
+
+void Resolve(TfLiteContext* context) {
+  g_resolved = true;
+  g_chain_count = 0;
+  for (int i = 0; i < g_entry_count; ++i) {
+    g_entries[i].chain = -1;
+    g_entries[i].role = kNone;
+  }
+  for (int i = 0; i < g_entry_count; ++i) {
+    if (g_entries[i].kind != kMean || g_entries[i].chain >= 0) continue;
+    Chain c;
+    if (!MatchChain(context, i, &c)) continue;
+    bool free_entries = true;
+    for (int r = 0; r < kRoles; ++r) free_entries &= g_entries[c.entry[r]].chain < 0;
+    if (!free_entries) continue;
+    const int k = g_chain_count++;
+    g_chains[k] = c;
+    for (int r = 0; r < kRoles; ++r) {
+      g_entries[c.entry[r]].chain = k;
+      g_entries[c.entry[r]].role = static_cast<Role>(r);
+    }
+  }
+}
+
+Entry* Find(TfLiteNode* node) {
+  if (g_cursor < g_entry_count && g_entries[g_cursor].node == node) {
+    return &g_entries[g_cursor++];
+  }
+  for (int i = 0; i < g_entry_count; ++i) {
+    if (g_entries[i].node == node) {
+      g_cursor = i + 1;
+      return &g_entries[i];
+    }
+  }
+  return nullptr;
+}
+
+// ---- Fused evaluation. ----
+
+TfLiteStatus RunStats(TfLiteContext* context, const Chain& c) {
+  const Entry& em = g_entries[c.entry[kMeanX]];
+  const Entry& esd = g_entries[c.entry[kSqDiff]];
+  const Entry& emd = g_entries[c.entry[kMeanD]];
+  const Entry& eeps = g_entries[c.entry[kAddEps]];
+  const int8_t* x = Eval(context, em.in0)->data.int8;
+  int8_t* m = Eval(context, em.out)->data.int8;
+  const int8_t eps = Eval(context, eeps.in1)->data.int8[0];
+  const auto* mean_x = static_cast<const tflite::OpDataReduce*>(em.node->user_data);
+  const auto* mean_d = static_cast<const tflite::OpDataReduce*>(emd.node->user_data);
+  const ArithmeticParams sd =
+      static_cast<const SquaredDifferenceOpData*>(esd.node->user_data)
+          ->arithmetic_params;
+  const ArithmeticParams add_eps =
+      AddParams(static_cast<const tflite::OpDataAdd*>(eeps.node->user_data));
+  const int depth = c.depth;
+  for (int r = 0; r < c.rows; ++r) {
+    const int8_t* row = x + r * depth;
+    int32_t sum = 0;
+    for (int j = 0; j < depth; ++j) sum += row[j];
+    const int8_t mean = MeanOfRow(mean_x, sum, depth);
+    m[r] = mean;
+    int32_t sum_sq = 0;
+    for (int j = 0; j < depth; ++j) sum_sq += SquaredDifference(row[j], mean, sd);
+    const int8_t var = MeanOfRow(mean_d, sum_sq, depth);
+    g_v2[r] = Add(var, eps, add_eps);
+  }
+  return kTfLiteOk;
+}
+
+TfLiteStatus RunOutput(TfLiteContext* context, const Chain& c) {
+  const Entry& eg = g_entries[c.entry[kMulGamma]];
+  const Entry& ex = g_entries[c.entry[kMulX]];
+  const Entry& em = g_entries[c.entry[kMulM]];
+  const Entry& eb = g_entries[c.entry[kSubBeta]];
+  const Entry& eo = g_entries[c.entry[kAddOut]];
+  const int8_t* rs = Eval(context, eg.in0)->data.int8;
+  const int8_t* gamma = Eval(context, eg.in1)->data.int8;
+  const int8_t* x = Eval(context, ex.in0)->data.int8;
+  const int8_t* m = Eval(context, em.in0)->data.int8;
+  const int8_t* beta = Eval(context, eb.in0)->data.int8;
+  const ArithmeticParams p_s =
+      MulParams(static_cast<const tflite::OpDataMul*>(eg.node->user_data));
+  const ArithmeticParams p_a =
+      MulParams(static_cast<const tflite::OpDataMul*>(ex.node->user_data));
+  const ArithmeticParams p_b =
+      MulParams(static_cast<const tflite::OpDataMul*>(em.node->user_data));
+  const ArithmeticParams p_c =
+      SubParams(static_cast<const tflite::OpDataSub*>(eb.node->user_data));
+  const ArithmeticParams p_y =
+      AddParams(static_cast<const tflite::OpDataAdd*>(eo.node->user_data));
+  const int depth = c.depth;
+  for (int r = 0; r < c.rows; ++r) {
+    const int8_t* row = x + r * depth;
+    int8_t* out = g_y + r * depth;
+    const int8_t rs_r = rs[r], m_r = m[r];
+    for (int j = 0; j < depth; ++j) {
+      const int8_t s = Mul(rs_r, gamma[j], p_s);
+      const int8_t a = Mul(row[j], s, p_a);
+      const int8_t b = Mul(m_r, s, p_b);
+      const int8_t cc = Sub(beta[j], b, p_c);
+      out[j] = Add(a, cc, p_y);
+    }
+  }
+  return kTfLiteOk;
+}
+
+TfLiteStatus Invoke(Kind kind, TfLiteContext* context, TfLiteNode* node) {
+  if (!g_resolved) Resolve(context);
+  Entry* e = Find(node);
+  if (e == nullptr || e->chain < 0) {
+    return g_original[kind].invoke(context, node);
+  }
+  if (!g_enabled) {
+    // Chains are still matched so a host test can compare both paths.
+    const TfLiteStatus status = g_original[kind].invoke(context, node);
+    if (g_trace != nullptr && e->role == kAddOut && status == kTfLiteOk) {
+      const Chain& c = g_chains[e->chain];
+      g_trace(e->chain, Eval(context, e->out)->data.int8, c.rows * c.depth);
+    }
+    return status;
+  }
+  const Chain& c = g_chains[e->chain];
+  // Each role must follow the previous one of the same chain.
+  const bool starts = e->role == kMeanX;
+  if (!starts && (g_active_chain != e->chain || g_stage != e->role - 1)) {
+    return kTfLiteError;
+  }
+  g_active_chain = e->chain;
+  g_stage = e->role;
+  switch (e->role) {
+    case kMeanX:
+      return RunStats(context, c);
+    case kAddEps: {
+      int8_t* v2 = Eval(context, e->out)->data.int8;
+      std::memcpy(v2, g_v2, c.rows);
+      return kTfLiteOk;
+    }
+    case kRsqrtV2:
+      return g_original[kind].invoke(context, node);
+    case kMulGamma:
+      return RunOutput(context, c);
+    case kAddOut: {
+      int8_t* y = Eval(context, e->out)->data.int8;
+      std::memcpy(y, g_y, static_cast<size_t>(c.rows) * c.depth);
+      if (g_trace != nullptr) g_trace(e->chain, y, c.rows * c.depth);
+      g_active_chain = -1;
+      g_stage = -1;
+      return kTfLiteOk;
+    }
+    default:
+      return kTfLiteOk;  // kSqDiff, kMeanD, kMulX, kMulM, kSubBeta
+  }
+}
+
+TfLiteStatus Prepare(Kind kind, TfLiteContext* context, TfLiteNode* node) {
+  const TfLiteStatus status = g_original[kind].prepare(context, node);
+  if (status != kTfLiteOk) return status;
+  // A new interpreter (or a repeated AllocateTensors) starts a new plan.
+  bool seen = false;
+  for (int i = 0; i < g_entry_count; ++i) seen |= g_entries[i].node == node;
+  if (g_resolved || seen) {
+    g_entry_count = 0;
+    g_resolved = false;
+  }
+  g_cursor = 0;
+  g_active_chain = -1;
+  g_stage = -1;
+  if (g_entry_count >= kMaxEntries || node->outputs->size != 1 ||
+      node->inputs->size < 1 || node->inputs->size > 2) {
+    return kTfLiteOk;  // not recorded: never fused
+  }
+  Entry& e = g_entries[g_entry_count++];
+  e.node = node;
+  e.kind = kind;
+  e.in0 = node->inputs->data[0];
+  e.in1 = node->inputs->size > 1 ? node->inputs->data[1] : -1;
+  e.out = node->outputs->data[0];
+  e.in0_const = InputIsConst(context, node, 0);
+  e.in1_const = node->inputs->size > 1 && InputIsConst(context, node, 1);
+  e.chain = -1;
+  e.role = kNone;
+  return kTfLiteOk;
+}
+
+template <Kind K>
+TfLiteStatus PrepareK(TfLiteContext* context, TfLiteNode* node) {
+  return Prepare(K, context, node);
+}
+
+template <Kind K>
+TfLiteStatus InvokeK(TfLiteContext* context, TfLiteNode* node) {
+  return Invoke(K, context, node);
+}
+
+template <Kind K>
+TfLiteRegistration Wrap(const TfLiteRegistration& original) {
+  g_original[K] = original;
+  TfLiteRegistration r = original;
+  r.prepare = PrepareK<K>;
+  r.invoke = InvokeK<K>;
+  return r;
+}
+
+}  // namespace
+
+TfLiteRegistration WrapLayerNormMean(const TfLiteRegistration& original) {
+  return Wrap<kMean>(original);
+}
+TfLiteRegistration WrapLayerNormSquaredDifference(
+    const TfLiteRegistration& original) {
+  return Wrap<kSquaredDifference>(original);
+}
+TfLiteRegistration WrapLayerNormAdd(const TfLiteRegistration& original) {
+  return Wrap<kAdd>(original);
+}
+TfLiteRegistration WrapLayerNormRsqrt(const TfLiteRegistration& original) {
+  return Wrap<kRsqrt>(original);
+}
+TfLiteRegistration WrapLayerNormMul(const TfLiteRegistration& original) {
+  return Wrap<kMul>(original);
+}
+TfLiteRegistration WrapLayerNormSub(const TfLiteRegistration& original) {
+  return Wrap<kSub>(original);
+}
+
+void SetLayerNormFusionEnabled(bool enabled) {
+  g_enabled = enabled;
+  g_resolved = false;
+}
+
+int LayerNormFusedChainCount() { return g_chain_count; }
+
+void SetLayerNormTrace(LayerNormTraceFn fn) { g_trace = fn; }
+
+}  // namespace aaml

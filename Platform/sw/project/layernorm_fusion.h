@@ -1,0 +1,43 @@
+#ifndef PLATFORM_SW_PROJECT_LAYERNORM_FUSION_H_
+#define PLATFORM_SW_PROJECT_LAYERNORM_FUSION_H_
+
+#include <cstdint>
+
+#include "tensorflow/lite/c/common.h"
+
+// LayerNorm fusion.
+//
+// This BERT model spells every LayerNorm as ten TFLM ops:
+//   m  = MEAN(x)                 v2 = ADD(v, eps)      a = MUL(x, s)
+//   d  = SQUARED_DIFFERENCE(x, m) rs = RSQRT(v2)       b = MUL(m, s)
+//   v  = MEAN(d)                 s  = MUL(rs, gamma)   c = SUB(beta, b)
+//                                                      y = ADD(a, c)
+// The wrapped kernels below recognise that chain from the tensor wiring and
+// compute it one row at a time, reusing each original kernel's own integer
+// arithmetic and quantization parameters, so y is bit-identical to running
+// the ten ops. Any chain that does not match exactly runs the original ops.
+//
+// Every tensor is only read or written while TFLM's memory plan keeps it
+// alive: m and v2 are written by their own producers, RSQRT runs unchanged,
+// and y is staged in a private buffer until the final ADD runs.
+namespace aaml {
+
+TfLiteRegistration WrapLayerNormMean(const TfLiteRegistration& original);
+TfLiteRegistration WrapLayerNormSquaredDifference(
+    const TfLiteRegistration& original);
+TfLiteRegistration WrapLayerNormAdd(const TfLiteRegistration& original);
+TfLiteRegistration WrapLayerNormRsqrt(const TfLiteRegistration& original);
+TfLiteRegistration WrapLayerNormMul(const TfLiteRegistration& original);
+TfLiteRegistration WrapLayerNormSub(const TfLiteRegistration& original);
+
+// Host test hooks. Fusion is on by default. With fusion off, chains are
+// still matched and the original ops run; the trace callback then sees each
+// chain's output either way, so a test can compare the two paths.
+void SetLayerNormFusionEnabled(bool enabled);
+int LayerNormFusedChainCount();
+typedef void (*LayerNormTraceFn)(int chain, const int8_t* y, int size);
+void SetLayerNormTrace(LayerNormTraceFn fn);
+
+}  // namespace aaml
+
+#endif  // PLATFORM_SW_PROJECT_LAYERNORM_FUSION_H_
