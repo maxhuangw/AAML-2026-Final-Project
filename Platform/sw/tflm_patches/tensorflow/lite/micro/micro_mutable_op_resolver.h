@@ -563,9 +563,9 @@ class MicroMutableOpResolver : public MicroOpResolver {
                       tflite::Register_TRANSPOSE_CONV(), ParseTransposeConv);
   }
 
-  TfLiteStatus AddTranspose() {
-    return AddBuiltin(BuiltinOperator_TRANSPOSE, Register_TRANSPOSE(),
-                      ParseTranspose);
+  TfLiteStatus AddTranspose(
+      const TfLiteRegistration& registration = Register_TRANSPOSE()) {
+    return AddBuiltin(BuiltinOperator_TRANSPOSE, registration, ParseTranspose);
   }
 
   TfLiteStatus AddUnpack() {

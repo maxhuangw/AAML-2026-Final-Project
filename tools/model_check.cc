@@ -1,5 +1,5 @@
 // Host check for the fused kernels (layernorm_fusion, attention_fusion,
-// add_table).
+// add_table, transpose_fast).
 //
 // Runs the real model on the host twice per input: once with every fused
 // path off (original TFLM kernels), once with them on. Compares, byte for
@@ -31,6 +31,7 @@
 #include "tensorflow/lite/micro/micro_interpreter.h"
 #include "tensorflow/lite/schema/schema_generated.h"
 #include "tflm_ops.h"
+#include "transpose_fast.h"
 
 namespace {
 
@@ -60,6 +61,7 @@ bool Invoke(tflite::MicroInterpreter* interp, bool fused, Run* run) {
   aaml::SetLayerNormFusionEnabled(fused);
   aaml::SetAttentionFusionEnabled(fused);
   aaml::SetAddTableEnabled(fused);
+  aaml::SetTransposeFastEnabled(fused);
   aaml::SetSoftmaxTrace(TraceSoftmax);
   g_ln.clear();
   g_sm.clear();

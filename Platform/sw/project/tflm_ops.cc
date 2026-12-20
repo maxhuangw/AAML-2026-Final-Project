@@ -3,6 +3,7 @@
 #include "add_table.h"
 #include "attention_fusion.h"
 #include "layernorm_fusion.h"
+#include "transpose_fast.h"
 
 void tflm_register_project_ops(ProjectOpResolver* resolver) {
     resolver->AddAdd(aaml::WrapLayerNormAdd(
@@ -25,6 +26,6 @@ void tflm_register_project_ops(ProjectOpResolver* resolver) {
     resolver->AddStridedSlice();
     resolver->AddSub(aaml::WrapLayerNormSub(tflite::Register_SUB()));
     resolver->AddTanh();
-    resolver->AddTranspose();
+    resolver->AddTranspose(aaml::WrapTransposeFast(tflite::Register_TRANSPOSE()));
     resolver->AddRelu();
 }
