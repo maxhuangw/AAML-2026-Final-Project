@@ -5,7 +5,7 @@ TFLM := ../tflite-micro
 PROJECT := ../Platform/sw/project
 
 .DEFAULT_GOAL := check
-.PHONY: check model-ops vectors requant-vectors
+.PHONY: check model-ops vectors requant-vectors model-check
 
 APP := ../Platform/sw/app
 
@@ -40,3 +40,15 @@ requant-vectors: $(BUILD_DIR)/requant_vectors
 
 $(BUILD_DIR)/requant_vectors: requant_vectors.cc $(PROJECT)/npu_emulator.cc $(PROJECT)/npu_emulator.h | $(BUILD_DIR)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++17 -I$(PROJECT) $(filter %.cc,$^) -o "$@"
+
+# Full model on the host: original TFLM kernels vs the fused paths
+# (layernorm_fusion, attention_fusion), compared byte for byte.
+#   make model-check                 public inputs only
+#   make model-check RANDOM=60       plus 60 random inputs
+RANDOM ?= 0
+MODEL_CHECK_DIR := $(abspath $(BUILD_DIR))/model_check
+
+model-check:
+	$(MAKE) -C ../Platform/sw prepare-src BUILD_DIR="$(MODEL_CHECK_DIR)"
+	$(MAKE) -f model_check.mk SRC="$(MODEL_CHECK_DIR)/src" -j$$(nproc)
+	"$(MODEL_CHECK_DIR)/model_check" "$(MODEL)" $(RANDOM)
