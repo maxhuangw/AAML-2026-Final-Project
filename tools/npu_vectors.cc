@@ -14,7 +14,8 @@
 //   vec_ops.hex    4 words per entry: kind, rs1, rs2, expected NPU_out
 //                  kind = packed instruction key (funct7 << 3) | funct3,
 //                  kind 8 = start of case rs1, kind 15 = end of program
-//   vec_patch.hex  for each WAIT(0): change count, then {offset[23:0], byte}
+//   vec_patch.hex  for each final WAIT (WAIT(0), or WAIT(1) not busy): change
+//                  count, then {offset[23:0], byte}
 //   vec_cases.txt  case number -> name and the STARTs it issues
 // With --quick only the small cases are generated.
 #include <cstdint>
@@ -181,7 +182,11 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
   }
   const uint32_t r = npu_emulator_op(opcode, rs1, rs2);
   program.back().out = r;
-  if (opcode == NPU_OP_WAIT && (uint32_t)rs1 == NPU_WAIT_BLOCK) {
+  // A WAIT that returns a final status: WAIT(0), or WAIT(1) once the NPU is
+  // idle (the driver polls WAIT(1) until then; the testbench does the same).
+  if (opcode == NPU_OP_WAIT &&
+      ((uint32_t)rs1 == NPU_WAIT_BLOCK ||
+       ((uint32_t)rs1 == NPU_WAIT_POLL && !(r & NPU_POLL_BUSY)))) {
     std::vector<std::pair<uint32_t, uint8_t>> p;
     for (uint32_t i = 0; i < kImageBytes; ++i)
       if (exp_img[i] != last_img[i]) p.push_back({i, exp_img[i]});
