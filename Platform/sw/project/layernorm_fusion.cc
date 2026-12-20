@@ -83,6 +83,9 @@ int g_active_chain = -1;
 int g_stage = -1;
 int8_t g_v2[kMaxRows];
 int8_t g_y[kMaxElements];
+// Per-column s and c of the row being normalized (RunOutput).
+int8_t g_col_s[kMaxElements];
+int8_t g_col_c[kMaxElements];
 
 const TfLiteEvalTensor* Eval(TfLiteContext* context, int index) {
   return context->GetEvalTensor(context, index);
@@ -317,15 +320,20 @@ void ClaimTables(int chain, const TfLiteNode* owner) {
   g_table_owner[chain] = owner;
 }
 
-// Row `key` of `t`, filled with f(key, x) for x in [-128, 127] on first use.
+// Fills row `key` of `t` with f(key, x) for x in [-128, 127]. Kept out of
+// line so the hot loops that call it stay small.
+template <typename F>
+__attribute__((noinline)) void Fill(Table& t, int32_t key, F f) {
+  int8_t* row = t.v[key + 128];
+  for (int x = -128; x < 128; ++x) row[x + 128] = f(key, x);
+  t.ready[key + 128] = true;
+}
+
+// Row `key` of `t`, filled on first use.
 template <typename F>
 inline const int8_t* Row(Table& t, int32_t key, F f) {
-  int8_t* row = t.v[key + 128];
-  if (!t.ready[key + 128]) {
-    for (int x = -128; x < 128; ++x) row[x + 128] = f(key, x);
-    t.ready[key + 128] = true;
-  }
-  return row;
+  if (!t.ready[key + 128]) Fill(t, key, f);
+  return t.v[key + 128];
 }
 
 // ---- Chain detection. ----
@@ -620,17 +628,27 @@ TfLiteStatus RunOutput(TfLiteContext* context, const Chain& c, int chain) {
   const auto c_fn = [q_c](int32_t k, int32_t v) { return AddSubS<-1>(k, v, q_c); };
   const auto a_fn = [q_a](int32_t k, int32_t v) { return MulS(v, k, q_a); };
   const auto y_fn = [q_y](int32_t k, int32_t v) { return AddSubS<+1>(v, k, q_y); };
+  // beta is a per-chain constant: make its rows of c ready up front.
+  for (int j = 0; j < depth; ++j) Row(t.c, beta[j], c_fn);
   for (int r = 0; r < c.rows; ++r) {
     const int8_t* row = x + r * depth;
     int8_t* out = g_y + r * depth;
     const int8_t* s_row = Row(t.s, rs[r], s_fn) + 128;  // s = s_row[gamma]
     const int8_t* b_row = Row(t.b, m[r], b_fn) + 128;   // b = b_row[s]
+    // Pass 1: s and c per column (they do not depend on x), and the rows of
+    // a and y those values select.
     for (int j = 0; j < depth; ++j) {
       const int8_t s = s_row[gamma[j]];
-      const int8_t b = b_row[s];
-      const int8_t cc = Row(t.c, beta[j], c_fn)[b + 128];
-      const int8_t a = Row(t.a, s, a_fn)[row[j] + 128];
-      out[j] = Row(t.y, cc, y_fn)[a + 128];
+      const int8_t cc = t.c.v[beta[j] + 128][b_row[s] + 128];
+      g_col_s[j] = s;
+      g_col_c[j] = cc;
+      if (!t.a.ready[s + 128]) Fill(t.a, s, a_fn);
+      if (!t.y.ready[cc + 128]) Fill(t.y, cc, y_fn);
+    }
+    // Pass 2: two lookups per element, no checks.
+    for (int j = 0; j < depth; ++j) {
+      const int8_t a = t.a.v[g_col_s[j] + 128][row[j] + 128];
+      out[j] = t.y.v[g_col_c[j] + 128][a + 128];
     }
   }
   return kTfLiteOk;

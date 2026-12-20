@@ -344,6 +344,8 @@ Entry* Find(TfLiteNode* node) {
 // t3 for every element: one 256-entry table per mask byte in use.
 int8_t g_lut[256][256];
 bool g_lut_ready[256];
+constexpr int kMaxDepth = 4096;
+const int8_t* g_col_lut[kMaxDepth];  // RunScores: table of each mask column
 
 TfLiteStatus RunScores(TfLiteContext* context, const Chain& c) {
   const Entry& ec = g_entries[c.entry[kScale]];
@@ -369,14 +371,25 @@ TfLiteStatus RunScores(TfLiteContext* context, const Chain& c) {
   const bool per_column = FlatSize(mask) != n;
   const int8_t* s = scores->data.int8;
   const int8_t* mk = mask->data.int8;
-  for (int i = 0; i < n; ++i) {
-    const int8_t mv = mk[per_column ? i % depth : i];
+  const auto lut_for = [&](int8_t mv) -> const int8_t* {
     int8_t* lut = g_lut[mv + 128];
     if (!g_lut_ready[mv + 128]) {
       for (int x = 0; x < 256; ++x) lut[x] = Add(Add(t1[x], mv, p2), c2, p3);
       g_lut_ready[mv + 128] = true;
     }
-    g_t3[i] = lut[s[i] + 128];
+    return lut + 128;
+  };
+  if (per_column) {
+    // Mask repeats every `depth` elements: one table pointer per column.
+    if (depth <= 0 || depth > kMaxDepth || n % depth != 0) return kTfLiteError;
+    for (int col = 0; col < depth; ++col) g_col_lut[col] = lut_for(mk[col]);
+    for (int i = 0; i < n; i += depth) {
+      const int8_t* srow = s + i;
+      int8_t* out = g_t3 + i;
+      for (int col = 0; col < depth; ++col) out[col] = g_col_lut[col][srow[col]];
+    }
+  } else {
+    for (int i = 0; i < n; ++i) g_t3[i] = lut_for(mk[i])[s[i]];
   }
   return kTfLiteOk;
 }
