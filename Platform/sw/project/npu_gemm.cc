@@ -25,19 +25,108 @@ bool NeedsPacking(const int8_t* data, int stride) {
   return ((reinterpret_cast<uintptr_t>(data) | stride) & 3u) != 0;
 }
 
+typedef uint32_t __attribute__((__may_alias__)) Word;
+
+// memcpy for buffers whose addresses differ mod 4. newlib's memcpy copies
+// those one byte at a time; this aligns the destination and builds each
+// destination word from two aligned source words (little-endian). Source
+// reads never leave the words that hold src[0, bytes).
+void CopyBytes(int8_t* dst, const int8_t* src, int bytes) {
+  while (bytes > 0 && (reinterpret_cast<uintptr_t>(dst) & 3u)) {
+    *dst++ = *src++;
+    --bytes;
+  }
+  const unsigned shift = (reinterpret_cast<uintptr_t>(src) & 3u) * 8;
+  if (shift == 0) {
+    memcpy(dst, src, bytes);
+    return;
+  }
+  const Word* s = reinterpret_cast<const Word*>(
+      reinterpret_cast<uintptr_t>(src) & ~uintptr_t(3));
+  Word* d = reinterpret_cast<Word*>(dst);
+  uint32_t lo = s[0];
+  int words = bytes >> 2;
+  for (; words >= 4; words -= 4) {
+    const uint32_t w1 = s[1], w2 = s[2], w3 = s[3], w4 = s[4];
+    d[0] = (lo >> shift) | (w1 << (32 - shift));
+    d[1] = (w1 >> shift) | (w2 << (32 - shift));
+    d[2] = (w2 >> shift) | (w3 << (32 - shift));
+    d[3] = (w3 >> shift) | (w4 << (32 - shift));
+    lo = w4;
+    s += 4;
+    d += 4;
+  }
+  for (; words > 0; --words) {
+    const uint32_t hi = s[1];
+    *d++ = (lo >> shift) | (hi << (32 - shift));
+    lo = hi;
+    ++s;
+  }
+  const int done = bytes & ~3;
+  for (int i = done; i < bytes; ++i) dst[i] = src[i];
+}
+
 void PackRows(const int8_t* src, int rows, int k, int stride, int8_t* dst) {
   for (int row = 0; row < rows; ++row) {
-    memcpy(dst, src, k);
+    CopyBytes(dst, src, k);
     memset(dst + k, 0, stride - k);
     src += k;
     dst += stride;
   }
 }
 
+// dst[c][d] = src[d][c] for a 4x4 block of bytes: four source rows of four
+// columns in, four destination rows of four depths out (little-endian).
+inline void Transpose4x4(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
+                         Word* d0, Word* d1, Word* d2, Word* d3) {
+  const uint32_t t0 = (w0 & 0x00ff00ffu) | ((w1 & 0x00ff00ffu) << 8);
+  const uint32_t t1 = ((w0 >> 8) & 0x00ff00ffu) | (w1 & 0xff00ff00u);
+  const uint32_t t2 = (w2 & 0x00ff00ffu) | ((w3 & 0x00ff00ffu) << 8);
+  const uint32_t t3 = ((w2 >> 8) & 0x00ff00ffu) | (w3 & 0xff00ff00u);
+  *d0 = (t0 & 0xffffu) | (t2 << 16);
+  *d1 = (t1 & 0xffffu) | (t3 << 16);
+  *d2 = (t0 >> 16) | (t2 & 0xffff0000u);
+  *d3 = (t1 >> 16) | (t3 & 0xffff0000u);
+}
+
 // Combine the RHS transpose and DMA padding in a single pass.
 void PackTransposedRows(const int8_t* src, int cols, int k, int src_stride,
                         int dst_stride, int8_t* dst) {
-  for (int col = 0; col < cols; ++col) {
+  int col = 0;
+  // Word path: whole 4x4 blocks; the last partial block of depths reads
+  // zeros for the missing rows, which is the DMA padding.
+  if (((reinterpret_cast<uintptr_t>(src) | src_stride | dst_stride) & 3u) ==
+          0 &&
+      dst_stride == ((k + 3) & ~3)) {
+    for (; col + 4 <= cols; col += 4) {
+      int8_t* out = dst + static_cast<size_t>(col) * dst_stride;
+      Word* o0 = reinterpret_cast<Word*>(out);
+      Word* o1 = reinterpret_cast<Word*>(out + dst_stride);
+      Word* o2 = reinterpret_cast<Word*>(out + 2 * dst_stride);
+      Word* o3 = reinterpret_cast<Word*>(out + 3 * dst_stride);
+      const int8_t* in = src + col;
+      int depth = 0;
+      for (; depth + 4 <= k; depth += 4) {
+        Transpose4x4(*reinterpret_cast<const Word*>(in),
+                     *reinterpret_cast<const Word*>(in + src_stride),
+                     *reinterpret_cast<const Word*>(in + 2 * src_stride),
+                     *reinterpret_cast<const Word*>(in + 3 * src_stride),
+                     o0++, o1++, o2++, o3++);
+        in += 4 * src_stride;
+      }
+      if (depth < k) {
+        const int left = k - depth;
+        const uint32_t w0 = *reinterpret_cast<const Word*>(in);
+        const uint32_t w1 =
+            left > 1 ? *reinterpret_cast<const Word*>(in + src_stride) : 0;
+        const uint32_t w2 =
+            left > 2 ? *reinterpret_cast<const Word*>(in + 2 * src_stride) : 0;
+        Transpose4x4(w0, w1, w2, 0, o0, o1, o2, o3);
+      }
+    }
+    dst += static_cast<size_t>(col) * dst_stride;
+  }
+  for (; col < cols; ++col) {
     for (int depth = 0; depth < k; ++depth) {
       dst[depth] = src[static_cast<size_t>(depth) * src_stride + col];
     }
@@ -175,7 +264,7 @@ bool NpuGemmInt8(const int8_t* a, const int8_t* b, const int32_t* bias,
         for (int i = 0; i < rows; ++i) {
           int8_t* output = output_tile + static_cast<size_t>(i) * n;
           if (use_requant) {
-            memcpy(output, packed_c + i * ldc, cols);
+            CopyBytes(output, packed_c + i * ldc, cols);
             continue;
           }
           for (int j = 0; j < cols; ++j) {
