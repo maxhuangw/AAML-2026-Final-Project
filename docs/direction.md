@@ -35,7 +35,7 @@
    - 最後一層只算 [CLS]（第 0 列）。
    - 執行時偵測到 softmax 輸出恆為常數的層，跳過只供給它的 Q/K FC 和 Q×Kᵀ，P×V 只算一列再複製。
    - 每一項都要對任意輸入完全等價，並寫進 README。
-3. **加速最慢的 CPU 算子**：依 profiling 結果，用保留的 funct7 `0x41` 做硬體（例如 softmax 或 LayerNorm）。
+3. **加速最慢的 CPU 算子**：依 profiling 結果，用保留的 funct7 `0x45` 做硬體（例如 softmax 或 LayerNorm）。
 4. **提高時脈**：排名依毫秒計算。時脈以 5 MHz 為一步，助教允許改 CPU 的 RTL 來修時序，但不能改 `build_SoC.tcl` 和 `.xdc`。
 
 ## 分工與時程

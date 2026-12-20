@@ -5,19 +5,30 @@
 
 #include <stdint.h>
 
-// cfu_raw_op_hw passes these instruction fields to the assembler as text.
+// Keep the instruction fields as assembler immediates.
 #define NPU_FUNCT7 0x40
-// funct7 0x41..0x4F are reserved for future NPU instruction groups.
+#define NPU_SET_SHAPE 1
+#define NPU_SET_MATRIX 2
+#define NPU_FUNCT7_A 0x40
+#define NPU_FUNCT7_B 0x41
+#define NPU_FUNCT7_C 0x42
+#define NPU_SET_OFFSET 3
+#define NPU_SET_QUANT 4
+#define NPU_STATE 5
+#define NPU_FUNCT7_START 0x43
+#define NPU_FUNCT7_WAIT 0x44
+// funct7 0x45..0x4F are reserved.
 
-// funct3 values.
-#define NPU_SET_SHAPE 0   // rs1 = M, rs2 = (N << 16) | K
-#define NPU_SET_A 1       // rs1 = A address, rs2 = lda (bytes)
-#define NPU_SET_B 2       // rs1 = B address, rs2 = ldb (bytes)
-#define NPU_SET_C 3       // rs1 = C address, rs2 = ldc (bytes)
-#define NPU_SET_OFFSET 4  // rs1 = a_offset (-zA), rs2 = b_offset (-zB)
-#define NPU_SET_QUANT 5   // rs1 = quant table address, rs2 = NPU_QUANT_WORD()
-#define NPU_START 6       // rs1 = NPU_MODE_*
-#define NPU_WAIT 7        // rs1 = NPU_WAIT_*
+// Packed keys for software decoding and instruction traces.
+#define NPU_OPCODE(funct3, funct7) (((funct7) << 3) | (funct3))
+#define NPU_OP_SET_SHAPE NPU_OPCODE(NPU_SET_SHAPE, NPU_FUNCT7)
+#define NPU_OP_SET_A NPU_OPCODE(NPU_SET_MATRIX, NPU_FUNCT7_A)
+#define NPU_OP_SET_B NPU_OPCODE(NPU_SET_MATRIX, NPU_FUNCT7_B)
+#define NPU_OP_SET_C NPU_OPCODE(NPU_SET_MATRIX, NPU_FUNCT7_C)
+#define NPU_OP_SET_OFFSET NPU_OPCODE(NPU_SET_OFFSET, NPU_FUNCT7)
+#define NPU_OP_SET_QUANT NPU_OPCODE(NPU_SET_QUANT, NPU_FUNCT7)
+#define NPU_OP_START NPU_OPCODE(NPU_STATE, NPU_FUNCT7_START)
+#define NPU_OP_WAIT NPU_OPCODE(NPU_STATE, NPU_FUNCT7_WAIT)
 
 // START modes.
 #define NPU_MODE_RAW_I32 0u    // C = raw int32 accumulators

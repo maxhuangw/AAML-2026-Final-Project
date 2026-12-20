@@ -71,9 +71,9 @@ bool RunTile(const int8_t* a, const int8_t* b, int m, int n, int k, int lda,
   const size_t output_bytes = (m - 1) * ldc +
                               (quant ? n : n * sizeof(int32_t));
   if (cfu_raw_op(NPU_SET_SHAPE, NPU_FUNCT7, m, (n << 16) | k) != NPU_OK ||
-      cfu_raw_op(NPU_SET_A, NPU_FUNCT7, a, lda) != NPU_OK ||
-      cfu_raw_op(NPU_SET_B, NPU_FUNCT7, b, ldb) != NPU_OK ||
-      cfu_raw_op(NPU_SET_C, NPU_FUNCT7, c, ldc) != NPU_OK ||
+      cfu_raw_op(NPU_SET_MATRIX, NPU_FUNCT7_A, a, lda) != NPU_OK ||
+      cfu_raw_op(NPU_SET_MATRIX, NPU_FUNCT7_B, b, ldb) != NPU_OK ||
+      cfu_raw_op(NPU_SET_MATRIX, NPU_FUNCT7_C, c, ldc) != NPU_OK ||
       cfu_raw_op(NPU_SET_OFFSET, NPU_FUNCT7, a_offset, b_offset) != NPU_OK) {
     return false;
   }
@@ -83,10 +83,10 @@ bool RunTile(const int8_t* a, const int8_t* b, int m, int n, int k, int lda,
   }
   CleanDataCache();
   const uint32_t mode = quant ? NPU_MODE_REQUANT_I8 : NPU_MODE_RAW_I32;
-  if (cfu_raw_op(NPU_START, NPU_FUNCT7, mode, 0) != NPU_OK) {
+  if (cfu_raw_op(NPU_STATE, NPU_FUNCT7_START, mode, 0) != NPU_OK) {
     return false;
   }
-  const uint32_t status = cfu_raw_op(NPU_WAIT, NPU_FUNCT7, NPU_WAIT_BLOCK, 0);
+  const uint32_t status = cfu_raw_op(NPU_STATE, NPU_FUNCT7_WAIT, NPU_WAIT_BLOCK, 0);
   InvalidateOutput(c, output_bytes);
   return status == NPU_OK;
 }

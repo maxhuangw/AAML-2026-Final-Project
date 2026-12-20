@@ -16,22 +16,22 @@
 
 ## 2. 指令編碼
 
-全部使用 CUSTOM-0（opcode `0x0B`），**funct7 = `0x40`**。funct7 不是 `0x40` 的指令，NPU 一律回傳 `BAD_OP`，不做任何動作。
+全部使用 CUSTOM-0（opcode `0x0B`），由 `(funct3, funct7)` 共同決定操作。
+`cfu_raw_op(funct3, funct7, rs1, rs2)` 傳入兩個操作數，`rd` 接收回傳值。
+下表以外的組合由 NPU 回傳 `BAD_OP`。其中 `0x45`–`0x4F` 保留給未來擴充。
+舊版 GEMM 把所有操作編在 `funct7=0x40`。採用下表後，韌體和 bitstream 必須一起更新。
 
-funct3 只有 8 個值，0x40 底下已經全部用完。**funct7 `0x41`–`0x4F` 保留給之後新增的指令群組**，例如 softmax 或 element-wise 加速。目前不新增，等 v1 上板量測過 CPU 端的耗時再決定。
-
-用法是 `cfu_raw_op(funct3, 0x40, rs1, rs2)`。CPU 會停住等 NPU 回覆，所以除了 `WAIT` 以外，每個指令都在幾個 cycle 內回傳。
-
-| funct3 | 名稱 | rs1 | rs2 | 回傳值 |
-|---|---|---|---|---|
-| 0 | `SET_SHAPE` | M | `(N << 16) \| K` | 0 |
-| 1 | `SET_A` | A 起始位址 | lda：A 每列的 byte 間距 | 0 |
-| 2 | `SET_B` | B 起始位址 | ldb：B 每列的 byte 間距 | 0 |
-| 3 | `SET_C` | C 起始位址 | ldc：C 每列的 byte 間距 | 0 |
-| 4 | `SET_OFFSET` | a_offset（= −zA，有號，範圍 [−128, 128]） | b_offset（= −zB，範圍同左） | 0；超出範圍時回傳 `BAD_ARG`，原本的值不變 |
-| 5 | `SET_QUANT` | requant 表位址 | `{act_max[31:24], act_min[23:16], flags[15:8], out_zp[7:0]}`，三個 8-bit 值都是有號數 | 0 |
-| 6 | `START` | mode：0 = INT32 原始累加；1 = INT8 requant | 未使用 | 0 表示已啟動，非 0 是錯誤碼，此時不會啟動 |
-| 7 | `WAIT` | 0 = 等到完成；1 = 只查詢狀態；2/3/4 = 讀效能計數器 | 未使用 | 見下方說明 |
+| funct3 | funct7 | 名稱 | rs1 | rs2 | 回傳值 |
+|---:|---:|---|---|---|---|
+| 0 | `0x05` | Scalar platform test | 測試值 A | 測試值 B | `(A + B + 5) mod 2^32` |
+| 1 | `0x40` | `SET_SHAPE` | M | 高 16 bits 為 N，低 16 bits 為 K | 0 |
+| 2 | `0x40` | `SET_A` | A 起始位址 | lda（bytes） | 0 |
+| 2 | `0x41` | `SET_B` | B 起始位址 | ldb（bytes） | 0 |
+| 2 | `0x42` | `SET_C` | C 起始位址 | ldc（bytes） | 0 |
+| 3 | `0x40` | `SET_OFFSET` | a_offset（−zA） | b_offset（−zB） | 0，超出 [−128, 128] 時回傳 `BAD_ARG` |
+| 4 | `0x40` | `SET_QUANT` | 量化表位址 | `{act_max[31:24], act_min[23:16], flags[15:8], out_zp[7:0]}` | 0 |
+| 5 | `0x43` | `START` | mode 0 = 原始 INT32，mode 1 = requantized INT8 | 未使用 | 0 表示已啟動 |
+| 5 | `0x44` | `WAIT` | 0 = 阻塞，1 = 查詢，2/3/4 = cycles | 未使用 | 見下方說明 |
 
 - 設定暫存器 reset 後全為 0，之後會**一直保留**到下一次覆寫。例如 BMM 的 8 個 head，每次只要重設 A/B/C 位址再 `START`。
 - `START` 送出後，NPU 就在背景工作，CPU 可以先做別的事。用 `WAIT(0)` 等待完成，它會回傳最終狀態。
@@ -48,7 +48,7 @@ funct3 只有 8 個值，0x40 底下已經全部用完。**funct7 `0x41`–`0x4F
 | 1 | `BUSY` | NPU 還在執行 |
 | 2 | `BAD_SHAPE` | M/N/K 是 0，或超過上限 |
 | 3 | `BAD_ALIGN` | 位址或 stride 沒有 4-byte 對齊 |
-| 4 | `BAD_OP` | funct7 錯誤，或 mode 不支援 |
+| 4 | `BAD_OP` | 指令編碼、mode 或 WAIT selector 不支援 |
 | 5 | `AXI_ERR` | RRESP 或 BRESP 不是 OKAY；C 的內容要丟棄 |
 | 6 | `BAD_ARG` | offset 超出範圍；stride 小於一列的長度；mode 1 的 requant 參數不合法 |
 
@@ -137,7 +137,7 @@ mode 1 在 12/22 前不穩定的話，就用 mode 0 的版本交件。mode 0 已
 
 **軟體模擬器（已完成）**：
 - 指令常數在 [npu_isa.h](../Platform/sw/project/npu_isa.h)，driver 請 include 這個檔案，不要自己再定義一份。
-- 模擬器在 [npu_emulator.cc](../Platform/sw/project/npu_emulator.cc)。`software_cfu_raw()` 收到 funct7=0x40 時會交給它處理。
+- 模擬器在 [npu_emulator.cc](../Platform/sw/project/npu_emulator.cc)。`software_cfu_raw()` 將 NPU 指令群組的 funct3 與 funct7 一起交給它解碼。
 - 在 `project.mk` 設定 `USE_SOFTWARE_CFU := 1`，driver 就會跑在模擬器上；改回 0 就會用真的 NPU，driver 不需要修改。
 - 模擬器沒有 cycle 模型：`START` 當下就算完，`WAIT(2/3/4)` 回傳 0。
 - `make -C tools check` 會用 TFLM 自己的 `FullyConnectedPerChannel`、`BatchMatMul`、`MultiplyByQuantizedMultiplier` 當 golden 驗證模擬器，CI 每次 push 都會跑。
@@ -162,5 +162,5 @@ int npu_gemm_wait(void);                    // 送出 WAIT(0)，並對 C 做 cbo
 1. mode 1 改為主要路徑，mode 0 只用來除錯。
 2. 新增 `SET_QUANT` flags bit1 `PER_ROW`，讓 V 的 FC 直接輸出 Vᵀ，省掉 CPU 轉置。
 3. coherence 改成「START 前執行一次 `fence.i`，WAIT 後 invalidate C」，不再逐條 `cbo_clean`。
-4. 保留 funct7 `0x41`–`0x4F` 給之後的指令群組，目前不新增指令。
+4. GEMM 使用 funct7 `0x40`–`0x44` 的指定組合，`0x45`–`0x4F` 保留給之後的指令群組。
 5. 時程改成 12/22 凍結。

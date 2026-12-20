@@ -48,10 +48,18 @@ module tb_npu_gemm;
 
     reg [31:0] result;
     integer wait_cycles;
-    task npu(input [2:0] f3, input [31:0] a, input [31:0] b);
+    localparam [9:0] CMD_SHAPE = 10'h201;
+    localparam [9:0] CMD_A = 10'h202;
+    localparam [9:0] CMD_B = 10'h20a;
+    localparam [9:0] CMD_C = 10'h212;
+    localparam [9:0] CMD_OFFSET = 10'h203;
+    localparam [9:0] CMD_START = 10'h21d;
+    localparam [9:0] CMD_WAIT = 10'h225;
+
+    task npu(input [9:0] opcode, input [31:0] a, input [31:0] b);
         begin
             @(negedge clk);
-            funct7 = 32'h40; funct3 = {1'b0, f3}; rs1 = a; rs2 = b; start = 1;
+            funct7 = {25'd0, opcode[9:3]}; funct3 = {1'b0, opcode[2:0]}; rs1 = a; rs2 = b; start = 1;
             @(negedge clk);
             start = 0;
             wait_cycles = 0;
@@ -134,16 +142,16 @@ module tb_npu_gemm;
             mem.wbursts = 0;
             // C rows plus one extra row of guard bytes.
             for (o = 0; o < (m + 1) * ldc; o = o + 1) mem.mem[cc - BASE + o] = FILL;
-            npu(0, m, (n << 16) | k);
-            npu(1, a, lda);
-            npu(2, b, ldb);
-            npu(3, cc, ldc);
-            npu(4, aoff, boff);
+            npu(CMD_SHAPE, m, (n << 16) | k);
+            npu(CMD_A, a, lda);
+            npu(CMD_B, b, ldb);
+            npu(CMD_C, cc, ldc);
+            npu(CMD_OFFSET, aoff, boff);
             if (result !== 0) begin failures = failures + 1; $display("FAIL SET_OFFSET %0d", result); end
             t0 = $time;
-            npu(6, 0, 0);
+            npu(CMD_START, 0, 0);
             if (result !== 0) begin failures = failures + 1; $display("FAIL START %0d", result); end
-            npu(7, 0, 0);
+            npu(CMD_WAIT, 0, 0);
             cycles = ($time - t0) / 10;
             if (result !== want_status) begin
                 failures = failures + 1;
@@ -187,8 +195,8 @@ module tb_npu_gemm;
                 if (bad_mem) failures = failures + 1;
                 if (bad_gap) failures = failures + 1;
             end
-            npu(7, 4, 0); store_cyc = result;
-            npu(7, 2, 0);
+            npu(CMD_WAIT, 4, 0); store_cyc = result;
+            npu(CMD_WAIT, 2, 0);
             $display("  %0s M=%0d N=%0d K=%0d: %0d cycles (load %0d, store tail %0d), %0d wrong (col %0d, mem %0d, gap %0d)",
                      name, m, n, k, cycles, result, store_cyc,
                      bad_vals + bad_mem + bad_gap, bad_vals, bad_mem, bad_gap);

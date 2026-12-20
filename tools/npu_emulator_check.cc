@@ -34,8 +34,8 @@ int failures = 0;
     }                                                        \
   } while (0)
 
-uint32_t Npu(uint32_t funct3, uintptr_t rs1, uintptr_t rs2) {
-  return software_cfu_raw(funct3, NPU_FUNCT7, (CfuWord)rs1, (CfuWord)rs2);
+uint32_t Npu(uint32_t opcode, uintptr_t rs1, uintptr_t rs2) {
+  return software_cfu_raw(opcode & 7u, opcode >> 3, (CfuWord)rs1, (CfuWord)rs2);
 }
 
 uint32_t Rng() {
@@ -69,16 +69,16 @@ struct Gemm {
 
 uint32_t Run(const Gemm& g, uint32_t mode, const NpuQuantEntry* table = nullptr,
              uint32_t quant_word = 0) {
-  Npu(NPU_SET_SHAPE, g.m, ((uint32_t)g.n << 16) | (uint32_t)g.k);
-  Npu(NPU_SET_A, (uintptr_t)g.a, g.lda);
-  Npu(NPU_SET_B, (uintptr_t)g.b, g.ldb);
-  Npu(NPU_SET_C, (uintptr_t)g.c, g.ldc);
-  uint32_t s = Npu(NPU_SET_OFFSET, (uintptr_t)(intptr_t)g.a_offset, (uintptr_t)(intptr_t)g.b_offset);
+  Npu(NPU_OP_SET_SHAPE, g.m, ((uint32_t)g.n << 16) | (uint32_t)g.k);
+  Npu(NPU_OP_SET_A, (uintptr_t)g.a, g.lda);
+  Npu(NPU_OP_SET_B, (uintptr_t)g.b, g.ldb);
+  Npu(NPU_OP_SET_C, (uintptr_t)g.c, g.ldc);
+  uint32_t s = Npu(NPU_OP_SET_OFFSET, (uintptr_t)(intptr_t)g.a_offset, (uintptr_t)(intptr_t)g.b_offset);
   if (s != NPU_OK) return s;
-  if (mode == NPU_MODE_REQUANT_I8) Npu(NPU_SET_QUANT, (uintptr_t)table, quant_word);
-  s = Npu(NPU_START, mode, 0);
+  if (mode == NPU_MODE_REQUANT_I8) Npu(NPU_OP_SET_QUANT, (uintptr_t)table, quant_word);
+  s = Npu(NPU_OP_START, mode, 0);
   if (s != NPU_OK) return s;
-  return Npu(NPU_WAIT, NPU_WAIT_BLOCK, 0);
+  return Npu(NPU_OP_WAIT, NPU_WAIT_BLOCK, 0);
 }
 
 void CheckHandVector() {
@@ -341,7 +341,7 @@ void CheckErrors() {
   Gemm g = ok;
   g.m = 0;
   EXPECT(Run(g, NPU_MODE_RAW_I32) == NPU_BAD_SHAPE, "M=0");
-  EXPECT(Npu(NPU_WAIT, NPU_WAIT_BLOCK, 0) == NPU_BAD_SHAPE, "WAIT after rejected START");
+  EXPECT(Npu(NPU_OP_WAIT, NPU_WAIT_BLOCK, 0) == NPU_BAD_SHAPE, "WAIT after rejected START");
   g = ok; g.m = NPU_MAX_M + 1;
   EXPECT(Run(g, NPU_MODE_RAW_I32) == NPU_BAD_SHAPE, "M too large");
   g = ok; g.k = NPU_MAX_K + 1;
@@ -355,11 +355,15 @@ void CheckErrors() {
   g = ok; g.a_offset = 129;
   EXPECT(Run(g, NPU_MODE_RAW_I32) == NPU_BAD_ARG, "offset out of range");
   EXPECT(Run(ok, 2) == NPU_BAD_OP, "bad mode");
-  EXPECT(Npu(NPU_WAIT, 9, 0) == NPU_BAD_OP, "bad WAIT selector");
+  EXPECT(Npu(NPU_OP_WAIT, 9, 0) == NPU_BAD_OP, "bad WAIT selector");
   NpuQuantEntry bad_q{0, 1 << 30, 31};
   EXPECT(Run(ok, NPU_MODE_REQUANT_I8, &bad_q, NPU_QUANT_WORD(0, 0, -128, 127)) == NPU_BAD_ARG,
          "shift out of range");
   EXPECT(Run(ok, NPU_MODE_RAW_I32) == NPU_OK, "valid run after errors");
+  EXPECT(software_cfu_raw(1, 0x41, 0, 0) == NPU_BAD_OP,
+         "reject unassigned funct3/funct7 pair");
+  EXPECT(software_cfu_raw(5, 0x45, 0, 0) == NPU_BAD_OP,
+         "reject reserved funct7");
   // Other funct7 values keep the template's behaviour.
   EXPECT(software_cfu_raw(0, 5, 1, 2) == 8, "template scalar op");
 }

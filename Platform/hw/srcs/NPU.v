@@ -65,10 +65,15 @@ module NPU (
     output M_AXI_RREADY
 );
     // ---- constants (keep in step with npu_isa.h) ----
-    localparam [6:0] FUNCT7_NPU = 7'h40;
-    localparam [2:0] OP_SET_SHAPE = 3'd0, OP_SET_A = 3'd1, OP_SET_B = 3'd2,
-                     OP_SET_C = 3'd3, OP_SET_OFFSET = 3'd4, OP_SET_QUANT = 3'd5,
-                     OP_START = 3'd6, OP_WAIT = 3'd7;
+    localparam [9:0] OP_PLATFORM_TEST = {7'h05, 3'd0},
+                     OP_SET_SHAPE = {7'h40, 3'd1},
+                     OP_SET_A = {7'h40, 3'd2},
+                     OP_SET_B = {7'h41, 3'd2},
+                     OP_SET_C = {7'h42, 3'd2},
+                     OP_SET_OFFSET = {7'h40, 3'd3},
+                     OP_SET_QUANT = {7'h40, 3'd4},
+                     OP_START = {7'h43, 3'd5},
+                     OP_WAIT = {7'h44, 3'd5};
     localparam [31:0] ST_OK = 0, ST_BUSY = 1, ST_BAD_SHAPE = 2, ST_BAD_ALIGN = 3,
                       ST_BAD_OP = 4, ST_BAD_ARG = 6;  // AXI_ERR (5) comes from the engine
     localparam [31:0] POLL_BUSY = 32'h8000_0000;
@@ -91,8 +96,12 @@ module NPU (
     wire [31:0] cyc_load, cyc_compute, cyc_store;
 
     // ---- decode ----
-    wire is_npu = funct7_i[6:0] == FUNCT7_NPU && funct7_i[31:7] == 0;
-    wire [2:0] op = funct3_i[2:0];
+    wire [9:0] op = {funct7_i[6:0], funct3_i[2:0]};
+    wire valid_fields = funct7_i[31:7] == 0 && !funct3_i[3];
+    wire valid_gemm_op = op == OP_SET_SHAPE || op == OP_SET_A ||
+                         op == OP_SET_B || op == OP_SET_C ||
+                         op == OP_SET_OFFSET || op == OP_SET_QUANT ||
+                         op == OP_START || op == OP_WAIT;
     wire busy = engine_busy || engine_start_r;
     // status_r updates on the edge after engine_done; forward it so a WAIT in
     // the done cycle does not read the previous status.
@@ -148,7 +157,9 @@ module NPU (
             end else if (NPU_start) begin
                 NPU_done <= 1;
                 NPU_out <= ST_OK;
-                if (!is_npu) begin
+                if (valid_fields && op == OP_PLATFORM_TEST) begin
+                    NPU_out <= rs1_i + rs2_i + 32'd5;
+                end else if (!valid_fields || !valid_gemm_op) begin
                     NPU_out <= ST_BAD_OP;
                 end else if (op == OP_WAIT) begin
                     case (rs1_i)

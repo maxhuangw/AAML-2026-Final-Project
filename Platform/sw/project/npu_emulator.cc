@@ -110,26 +110,26 @@ int32_t npu_requant_multiply(int32_t x, int32_t multiplier, int32_t shift) {
 // Matches the RTL reset: every register is zero.
 void npu_emulator_reset(void) { regs = NpuRegs(); }
 
-uint32_t npu_emulator_op(uint32_t funct3, uintptr_t rs1, uintptr_t rs2) {
-  switch (funct3) {
-    case NPU_SET_SHAPE:
+uint32_t npu_emulator_op(uint32_t opcode, uintptr_t rs1, uintptr_t rs2) {
+  switch (opcode) {
+    case NPU_OP_SET_SHAPE:
       regs.m = (uint32_t)rs1;
       regs.n = ((uint32_t)rs2 >> 16) & 0xFFFFu;
       regs.k = (uint32_t)rs2 & 0xFFFFu;
       return NPU_OK;
-    case NPU_SET_A:
+    case NPU_OP_SET_A:
       regs.a = rs1;
       regs.lda = (uint32_t)rs2;
       return NPU_OK;
-    case NPU_SET_B:
+    case NPU_OP_SET_B:
       regs.b = rs1;
       regs.ldb = (uint32_t)rs2;
       return NPU_OK;
-    case NPU_SET_C:
+    case NPU_OP_SET_C:
       regs.c = rs1;
       regs.ldc = (uint32_t)rs2;
       return NPU_OK;
-    case NPU_SET_OFFSET: {
+    case NPU_OP_SET_OFFSET: {
       const int32_t a_off = AsI32(rs1);
       const int32_t b_off = AsI32(rs2);
       if (a_off < NPU_MIN_OFFSET || a_off > NPU_MAX_OFFSET ||
@@ -140,18 +140,18 @@ uint32_t npu_emulator_op(uint32_t funct3, uintptr_t rs1, uintptr_t rs2) {
       regs.b_offset = b_off;
       return NPU_OK;
     }
-    case NPU_SET_QUANT:
+    case NPU_OP_SET_QUANT:
       regs.quant = rs1;
       regs.out_zp = SignExtend8((uint32_t)rs2);
       regs.quant_flags = ((uint32_t)rs2 >> 8) & 0xFFu;
       regs.act_min = SignExtend8((uint32_t)rs2 >> 16);
       regs.act_max = SignExtend8((uint32_t)rs2 >> 24);
       return NPU_OK;
-    case NPU_START:
+    case NPU_OP_START:
       // The emulator finishes inside START, so it is never BUSY.
       regs.status = Start((uint32_t)rs1);
       return regs.status;
-    case NPU_WAIT:
+    case NPU_OP_WAIT:
       switch ((uint32_t)rs1) {
         case NPU_WAIT_BLOCK:
         case NPU_WAIT_POLL:

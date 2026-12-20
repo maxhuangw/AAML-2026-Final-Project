@@ -55,8 +55,17 @@ module tb_npu_ctrl;
             result = out;
         end
     endtask
-    task npu(input [2:0] f3, input [31:0] a, input [31:0] b);
-        op(7'h40, f3, a, b);
+    localparam [9:0] CMD_SHAPE = 10'h201;
+    localparam [9:0] CMD_A = 10'h202;
+    localparam [9:0] CMD_B = 10'h20a;
+    localparam [9:0] CMD_C = 10'h212;
+    localparam [9:0] CMD_OFFSET = 10'h203;
+    localparam [9:0] CMD_QUANT = 10'h204;
+    localparam [9:0] CMD_START = 10'h21d;
+    localparam [9:0] CMD_WAIT = 10'h225;
+
+    task npu(input [9:0] opcode, input [31:0] a, input [31:0] b);
+        op(opcode[9:3], opcode[2:0], a, b);
     endtask
     task expect_eq(input [31:0] got, input [31:0] want, input [8*48-1:0] what);
         if (got !== want) begin
@@ -68,11 +77,11 @@ module tb_npu_ctrl;
     // A valid 2x2x3 setup.
     task setup_ok;
         begin
-            npu(0, 2, (2 << 16) | 3);
-            npu(1, 32'h1000, 4);
-            npu(2, 32'h2000, 4);
-            npu(3, 32'h3000, 16);
-            npu(4, 0, 0);
+            npu(CMD_SHAPE, 2, (2 << 16) | 3);
+            npu(CMD_A, 32'h1000, 4);
+            npu(CMD_B, 32'h2000, 4);
+            npu(CMD_C, 32'h3000, 16);
+            npu(CMD_OFFSET, 0, 0);
         end
     endtask
 
@@ -82,61 +91,61 @@ module tb_npu_ctrl;
         rst_n = 1;
 
         // Reset state: WAIT reports OK, configuration instructions reply OK quickly.
-        npu(7, 0, 0); expect_eq(result, 0, "WAIT after reset");
+        npu(CMD_WAIT, 0, 0); expect_eq(result, 0, "WAIT after reset");
         setup_ok;
         expect_eq(result, 0, "SET_OFFSET ok");
         if (latency > 3) begin failures = failures + 1; $display("FAIL SET latency %0d", latency); end
 
         // START errors, same order and codes as the emulator's CheckErrors.
-        npu(0, 0, (2 << 16) | 3); npu(6, 0, 0); expect_eq(result, 2, "M=0 -> BAD_SHAPE");
-        npu(7, 0, 0); expect_eq(result, 2, "WAIT after rejected START");
-        npu(0, 129, (2 << 16) | 3); npu(6, 0, 0); expect_eq(result, 2, "M=129");
-        npu(0, 2, (2 << 16) | 2049); npu(6, 0, 0); expect_eq(result, 2, "K=2049");
-        npu(0, 2, (4097 << 16) | 3); npu(6, 0, 0); expect_eq(result, 2, "N=4097");
-        setup_ok; npu(1, 32'h1001, 4); npu(6, 0, 0); expect_eq(result, 3, "misaligned A");
-        setup_ok; npu(2, 32'h2000, 6); npu(6, 0, 0); expect_eq(result, 3, "misaligned ldb");
-        setup_ok; npu(3, 32'h3000, 4); npu(6, 0, 0); expect_eq(result, 6, "ldc < N*4");
-        setup_ok; npu(1, 32'h1000, 0); npu(6, 0, 0); expect_eq(result, 6, "lda < K");
-        setup_ok; npu(6, 2, 0); expect_eq(result, 4, "bad mode");
+        npu(CMD_SHAPE, 0, (2 << 16) | 3); npu(CMD_START, 0, 0); expect_eq(result, 2, "M=0 -> BAD_SHAPE");
+        npu(CMD_WAIT, 0, 0); expect_eq(result, 2, "WAIT after rejected START");
+        npu(CMD_SHAPE, 129, (2 << 16) | 3); npu(CMD_START, 0, 0); expect_eq(result, 2, "M=129");
+        npu(CMD_SHAPE, 2, (2 << 16) | 2049); npu(CMD_START, 0, 0); expect_eq(result, 2, "K=2049");
+        npu(CMD_SHAPE, 2, (4097 << 16) | 3); npu(CMD_START, 0, 0); expect_eq(result, 2, "N=4097");
+        setup_ok; npu(CMD_A, 32'h1001, 4); npu(CMD_START, 0, 0); expect_eq(result, 3, "misaligned A");
+        setup_ok; npu(CMD_B, 32'h2000, 6); npu(CMD_START, 0, 0); expect_eq(result, 3, "misaligned ldb");
+        setup_ok; npu(CMD_C, 32'h3000, 4); npu(CMD_START, 0, 0); expect_eq(result, 6, "ldc < N*4");
+        setup_ok; npu(CMD_A, 32'h1000, 0); npu(CMD_START, 0, 0); expect_eq(result, 6, "lda < K");
+        setup_ok; npu(CMD_START, 2, 0); expect_eq(result, 4, "bad mode");
         // mode 1 checks (they reject, so nothing starts here; tb_npu_vectors
         // runs real mode 1 STARTs)
-        npu(5, 32'h4002, 32'h7F80_0000); npu(6, 1, 0); expect_eq(result, 3, "mode 1 misaligned table");
-        npu(5, 32'h4000, 32'hFB05_0000); npu(6, 1, 0); expect_eq(result, 6, "mode 1 act_min > act_max");
+        npu(CMD_QUANT, 32'h4002, 32'h7F80_0000); npu(CMD_START, 1, 0); expect_eq(result, 3, "mode 1 misaligned table");
+        npu(CMD_QUANT, 32'h4000, 32'hFB05_0000); npu(CMD_START, 1, 0); expect_eq(result, 6, "mode 1 act_min > act_max");
 
         // SET_OFFSET range: rejected values keep the old ones.
-        npu(4, 32'd129, 0); expect_eq(result, 6, "offset 129");
-        npu(4, -32'sd129, 0); expect_eq(result, 6, "offset -129");
-        npu(4, 32'd128, -32'sd128); expect_eq(result, 0, "offset 128/-128");
+        npu(CMD_OFFSET, 32'd129, 0); expect_eq(result, 6, "offset 129");
+        npu(CMD_OFFSET, -32'sd129, 0); expect_eq(result, 6, "offset -129");
+        npu(CMD_OFFSET, 32'd128, -32'sd128); expect_eq(result, 0, "offset 128/-128");
         expect_eq(dut.a_off_r, 128, "a_off kept");
-        npu(4, 32'd200, 0);
+        npu(CMD_OFFSET, 32'd200, 0);
         expect_eq(dut.a_off_r, 128, "a_off unchanged after reject");
 
         // Unknown funct7 and WAIT selector.
-        op(7'h41, 0, 0, 0); expect_eq(result, 4, "funct7 0x41");
-        op(7'h05, 0, 1, 2); expect_eq(result, 4, "funct7 0x05");
-        npu(7, 9, 0); expect_eq(result, 4, "WAIT selector 9");
+        op(7'h41, 1, 0, 0); expect_eq(result, 4, "invalid funct7/funct3 pair");
+        op(7'h05, 0, 100, 200); expect_eq(result, 305, "scalar platform test");
+        npu(CMD_WAIT, 9, 0); expect_eq(result, 4, "WAIT selector 9");
 
         // A good START runs in the background.
         setup_ok;
-        npu(6, 0, 0); expect_eq(result, 0, "START ok");
-        npu(7, 1, 0); expect_eq(result, 32'h8000_0000, "POLL busy");
-        npu(0, 5, 5); expect_eq(result, 1, "SET while busy -> BUSY");
+        npu(CMD_START, 0, 0); expect_eq(result, 0, "START ok");
+        npu(CMD_WAIT, 1, 0); expect_eq(result, 32'h8000_0000, "POLL busy");
+        npu(CMD_SHAPE, 5, 5); expect_eq(result, 1, "SET while busy -> BUSY");
         expect_eq(dut.m_r, 2, "M unchanged while busy");
-        npu(6, 0, 0); expect_eq(result, 1, "START while busy -> BUSY");
-        npu(7, 0, 0); expect_eq(result, 0, "WAIT blocks until done");
+        npu(CMD_START, 0, 0); expect_eq(result, 1, "START while busy -> BUSY");
+        npu(CMD_WAIT, 0, 0); expect_eq(result, 0, "WAIT blocks until done");
         if (latency < 5) begin failures = failures + 1; $display("FAIL WAIT did not block (%0d)", latency); end
-        npu(7, 1, 0); expect_eq(result, 0, "POLL after done");
-        npu(7, 3, 0);
+        npu(CMD_WAIT, 1, 0); expect_eq(result, 0, "POLL after done");
+        npu(CMD_WAIT, 3, 0);
         if (result == 0) begin failures = failures + 1; $display("FAIL compute cycle counter is 0"); end
 
         // WAIT issued exactly when the engine finishes must see the new status.
         setup_ok;
-        npu(6, 0, 0);
+        npu(CMD_START, 0, 0);
         // Make the stub finish with an error so old (OK) and new status differ.
         force dut.u_engine.status = 32'd5;
         wait (dut.engine_done);
         #1;  // start is sampled on the next edge, while engine_done is still high
-        funct7 = 32'h40; funct3 = 4'd7; rs1 = 0; rs2 = 0; start = 1;
+        funct7 = {25'd0, CMD_WAIT[9:3]}; funct3 = {1'b0, CMD_WAIT[2:0]}; rs1 = 0; rs2 = 0; start = 1;
         @(posedge clk); #1 start = 0;
         while (!done) @(negedge clk);
         expect_eq(out, 5, "WAIT in the done cycle sees new status");

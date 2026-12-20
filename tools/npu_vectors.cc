@@ -12,7 +12,7 @@
 //   vec_params.vh  `define VEC_BYTES / VEC_BASE for the testbench
 //   vec_init.hex   initial memory image, one byte per line
 //   vec_ops.hex    4 words per entry: kind, rs1, rs2, expected NPU_out
-//                  kind 0..7 = funct3 of an NPU instruction,
+//                  kind = packed instruction key (funct7 << 3) | funct3,
 //                  kind 8 = start of case rs1, kind 15 = end of program
 //   vec_patch.hex  for each WAIT(0): change count, then {offset[23:0], byte}
 //   vec_cases.txt  case number -> name and the STARTs it issues
@@ -125,23 +125,23 @@ void Bind(int e, uint32_t len, bool is_c) {
 
 // Replaces app/software_cfu.cc: record, then run on the emulator.
 uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord rs2) {
-  if (funct7 != NPU_FUNCT7) Fail("non-NPU instruction");
-  Entry e{funct3, rs1, rs2, 0};
+  const uint32_t opcode = NPU_OPCODE(funct3, funct7);
+  Entry e{opcode, rs1, rs2, 0};
   const int idx = (int)program.size();
-  switch (funct3) {
-    case NPU_SET_SHAPE:
+  switch (opcode) {
+    case NPU_OP_SET_SHAPE:
       live.m = (uint32_t)rs1;
       live.n = ((uint32_t)rs2 >> 16) & 0xFFFF;
       live.k = (uint32_t)rs2 & 0xFFFF;
       break;
-    case NPU_SET_A: live.ra = idx; live.lda = (uint32_t)rs2; break;
-    case NPU_SET_B: live.rb = idx; live.ldb = (uint32_t)rs2; break;
-    case NPU_SET_C: live.rc = idx; live.ldc = (uint32_t)rs2; break;
-    case NPU_SET_QUANT: live.rq = idx; live.qword = (uint32_t)rs2; break;
+    case NPU_OP_SET_A: live.ra = idx; live.lda = (uint32_t)rs2; break;
+    case NPU_OP_SET_B: live.rb = idx; live.ldb = (uint32_t)rs2; break;
+    case NPU_OP_SET_C: live.rc = idx; live.ldc = (uint32_t)rs2; break;
+    case NPU_OP_SET_QUANT: live.rq = idx; live.qword = (uint32_t)rs2; break;
     default: break;
   }
   program.push_back(e);
-  if (funct3 == NPU_START) {
+  if (opcode == NPU_OP_START) {
     // Copy the regions in before the emulator writes C. Only a START that
     // passes every check touches memory; the emulator must agree.
     // mode 1 adds the requant table. The hardware does not check table
@@ -164,7 +164,7 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
       Bind(live.rc, (live.m - 1) * live.ldc + ob * live.n, true);
       if (requant) Bind(live.rq, 12 * entries, false);
     }
-    const uint32_t st = npu_emulator_op(funct3, rs1, rs2);
+    const uint32_t st = npu_emulator_op(opcode, rs1, rs2);
     if (good != (st == NPU_OK)) Fail("generator and emulator disagree on a START check");
     if (st == NPU_OK) {
       const Region& rc = regions[program[live.rc].region];
@@ -179,9 +179,9 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
     program.back().out = st;
     return st;
   }
-  const uint32_t r = npu_emulator_op(funct3, rs1, rs2);
+  const uint32_t r = npu_emulator_op(opcode, rs1, rs2);
   program.back().out = r;
-  if (funct3 == NPU_WAIT && (uint32_t)rs1 == NPU_WAIT_BLOCK) {
+  if (opcode == NPU_OP_WAIT && (uint32_t)rs1 == NPU_WAIT_BLOCK) {
     std::vector<std::pair<uint32_t, uint8_t>> p;
     for (uint32_t i = 0; i < kImageBytes; ++i)
       if (exp_img[i] != last_img[i]) p.push_back({i, exp_img[i]});
@@ -229,8 +229,8 @@ void Driver(const char* name, int m, int n, int k, int a_off, int b_off, int mis
     Fail(name);
 }
 
-uint32_t Op(uint32_t f3, uintptr_t rs1, uintptr_t rs2) {
-  return software_cfu_raw(f3, NPU_FUNCT7, rs1, rs2);
+uint32_t Op(uint32_t opcode, uintptr_t rs1, uintptr_t rs2) {
+  return software_cfu_raw(opcode & 7u, opcode >> 3, rs1, rs2);
 }
 
 // Raw instruction sequences: errors, register reuse, offset extremes.
@@ -239,52 +239,52 @@ void Sequences() {
   int8_t* a = Buffer(64 * 16, 0);
   int8_t* b = Buffer(64 * 16, 0);
   int32_t* c = (int32_t*)Buffer(64 * 64 * 4, 0);
-  Op(NPU_SET_A, (uintptr_t)a, 16);
-  Op(NPU_SET_B, (uintptr_t)b, 16);
-  Op(NPU_SET_C, (uintptr_t)c, 64 * 4);
-  Op(NPU_SET_OFFSET, 3, (uintptr_t)(uint32_t)-5);
+  Op(NPU_OP_SET_A, (uintptr_t)a, 16);
+  Op(NPU_OP_SET_B, (uintptr_t)b, 16);
+  Op(NPU_OP_SET_C, (uintptr_t)c, 64 * 4);
+  Op(NPU_OP_SET_OFFSET, 3, (uintptr_t)(uint32_t)-5);
   const uint32_t bad_shapes[][2] = {{0, (8u << 16) | 16}, {129, (8u << 16) | 16},
                                     {261, (8u << 16) | 16}, {4, (0u << 16) | 16},
                                     {4, (4097u << 16) | 16}, {4, (8u << 16) | 0},
                                     {4, (8u << 16) | 2049}};
   for (auto& s : bad_shapes) {
-    Op(NPU_SET_SHAPE, s[0], s[1]);
-    Op(NPU_START, NPU_MODE_RAW_I32, 0);
-    Op(NPU_WAIT, NPU_WAIT_BLOCK, 0);
+    Op(NPU_OP_SET_SHAPE, s[0], s[1]);
+    Op(NPU_OP_START, NPU_MODE_RAW_I32, 0);
+    Op(NPU_OP_WAIT, NPU_WAIT_BLOCK, 0);
   }
-  Op(NPU_SET_SHAPE, 4, (8u << 16) | 16);
-  Op(NPU_START, 2, 0);  // unknown mode
-  Op(NPU_WAIT, NPU_WAIT_POLL, 0);
-  Op(NPU_SET_A, (uintptr_t)a + 2, 16);
-  Op(NPU_START, NPU_MODE_RAW_I32, 0);
-  Op(NPU_WAIT, NPU_WAIT_BLOCK, 0);
-  Op(NPU_SET_A, (uintptr_t)a, 12);  // lda < K
-  Op(NPU_START, NPU_MODE_RAW_I32, 0);
-  Op(NPU_WAIT, NPU_WAIT_BLOCK, 0);
-  Op(NPU_SET_A, (uintptr_t)a, 16);
-  Op(NPU_SET_C, (uintptr_t)c, 8 * 4 - 4);  // ldc < 4N
-  Op(NPU_START, NPU_MODE_RAW_I32, 0);
-  Op(NPU_WAIT, NPU_WAIT_BLOCK, 0);
+  Op(NPU_OP_SET_SHAPE, 4, (8u << 16) | 16);
+  Op(NPU_OP_START, 2, 0);  // unknown mode
+  Op(NPU_OP_WAIT, NPU_WAIT_POLL, 0);
+  Op(NPU_OP_SET_A, (uintptr_t)a + 2, 16);
+  Op(NPU_OP_START, NPU_MODE_RAW_I32, 0);
+  Op(NPU_OP_WAIT, NPU_WAIT_BLOCK, 0);
+  Op(NPU_OP_SET_A, (uintptr_t)a, 12);  // lda < K
+  Op(NPU_OP_START, NPU_MODE_RAW_I32, 0);
+  Op(NPU_OP_WAIT, NPU_WAIT_BLOCK, 0);
+  Op(NPU_OP_SET_A, (uintptr_t)a, 16);
+  Op(NPU_OP_SET_C, (uintptr_t)c, 8 * 4 - 4);  // ldc < 4N
+  Op(NPU_OP_START, NPU_MODE_RAW_I32, 0);
+  Op(NPU_OP_WAIT, NPU_WAIT_BLOCK, 0);
   // Out-of-range offsets are refused and leave the old offsets in place.
-  Op(NPU_SET_OFFSET, 129, 0);
-  Op(NPU_SET_OFFSET, 0, (uintptr_t)(uint32_t)-129);
-  Op(NPU_SET_C, (uintptr_t)c, 64 * 4);
-  Op(NPU_START, NPU_MODE_RAW_I32, 0);
-  Op(NPU_WAIT, NPU_WAIT_BLOCK, 0);
-  Op(NPU_WAIT, NPU_WAIT_POLL, 0);
+  Op(NPU_OP_SET_OFFSET, 129, 0);
+  Op(NPU_OP_SET_OFFSET, 0, (uintptr_t)(uint32_t)-129);
+  Op(NPU_OP_SET_C, (uintptr_t)c, 64 * 4);
+  Op(NPU_OP_START, NPU_MODE_RAW_I32, 0);
+  Op(NPU_OP_WAIT, NPU_WAIT_BLOCK, 0);
+  Op(NPU_OP_WAIT, NPU_WAIT_POLL, 0);
 
   BeginCase("register reuse: only SET_C / SET_OFFSET / SET_SHAPE change");
   int32_t* c2 = (int32_t*)Buffer(64 * 64 * 4, 0);
-  Op(NPU_SET_C, (uintptr_t)c2, 40 * 4);
-  Op(NPU_SET_OFFSET, (uintptr_t)(uint32_t)-128, 128);
-  Op(NPU_START, NPU_MODE_RAW_I32, 0);
-  Op(NPU_WAIT, NPU_WAIT_BLOCK, 0);
-  Op(NPU_SET_OFFSET, 128, (uintptr_t)(uint32_t)-128);
-  Op(NPU_START, NPU_MODE_RAW_I32, 0);
-  Op(NPU_WAIT, NPU_WAIT_BLOCK, 0);
-  Op(NPU_SET_SHAPE, 3, (5u << 16) | 13);
-  Op(NPU_START, NPU_MODE_RAW_I32, 0);
-  Op(NPU_WAIT, NPU_WAIT_BLOCK, 0);
+  Op(NPU_OP_SET_C, (uintptr_t)c2, 40 * 4);
+  Op(NPU_OP_SET_OFFSET, (uintptr_t)(uint32_t)-128, 128);
+  Op(NPU_OP_START, NPU_MODE_RAW_I32, 0);
+  Op(NPU_OP_WAIT, NPU_WAIT_BLOCK, 0);
+  Op(NPU_OP_SET_OFFSET, 128, (uintptr_t)(uint32_t)-128);
+  Op(NPU_OP_START, NPU_MODE_RAW_I32, 0);
+  Op(NPU_OP_WAIT, NPU_WAIT_BLOCK, 0);
+  Op(NPU_OP_SET_SHAPE, 3, (5u << 16) | 13);
+  Op(NPU_OP_START, NPU_MODE_RAW_I32, 0);
+  Op(NPU_OP_WAIT, NPU_WAIT_BLOCK, 0);
 }
 
 // ---- mode 1 (requant) ----
@@ -319,14 +319,14 @@ void Requant(const char* name, int m, int n, int k, uint32_t flags, int zp, int 
   int8_t* c = Buffer((size_t)m * ldc, 0);
   const int entries = (flags & 1) ? ((flags & 2) ? m : n) : 1;
   NpuQuantEntry* t = Table(entries, extreme);
-  Op(NPU_SET_SHAPE, m, ((uint32_t)n << 16) | k);
-  Op(NPU_SET_A, (uintptr_t)a, ld);
-  Op(NPU_SET_B, (uintptr_t)b, ld);
-  Op(NPU_SET_C, (uintptr_t)c, ldc);
-  Op(NPU_SET_OFFSET, (uintptr_t)(uint32_t)a_off, (uintptr_t)(uint32_t)b_off);
-  Op(NPU_SET_QUANT, (uintptr_t)t, NPU_QUANT_WORD(zp, flags, lo, hi));
-  if (Op(NPU_START, NPU_MODE_REQUANT_I8, 0) != NPU_OK) Fail(name);
-  Op(NPU_WAIT, NPU_WAIT_BLOCK, 0);
+  Op(NPU_OP_SET_SHAPE, m, ((uint32_t)n << 16) | k);
+  Op(NPU_OP_SET_A, (uintptr_t)a, ld);
+  Op(NPU_OP_SET_B, (uintptr_t)b, ld);
+  Op(NPU_OP_SET_C, (uintptr_t)c, ldc);
+  Op(NPU_OP_SET_OFFSET, (uintptr_t)(uint32_t)a_off, (uintptr_t)(uint32_t)b_off);
+  Op(NPU_OP_SET_QUANT, (uintptr_t)t, NPU_QUANT_WORD(zp, flags, lo, hi));
+  if (Op(NPU_OP_START, NPU_MODE_REQUANT_I8, 0) != NPU_OK) Fail(name);
+  Op(NPU_OP_WAIT, NPU_WAIT_BLOCK, 0);
 }
 
 void RequantSequences() {
@@ -335,31 +335,31 @@ void RequantSequences() {
   int8_t* b = Buffer(40 * 20, 0);
   int8_t* c = Buffer(16 * 160, 0);
   NpuQuantEntry* t = Table(40, false);
-  Op(NPU_SET_SHAPE, 16, (40u << 16) | 20);
-  Op(NPU_SET_A, (uintptr_t)a, 20);
-  Op(NPU_SET_B, (uintptr_t)b, 20);
-  Op(NPU_SET_C, (uintptr_t)c, 160);
-  Op(NPU_SET_OFFSET, 7, (uintptr_t)(uint32_t)-3);
-  Op(NPU_SET_QUANT, (uintptr_t)t + 2, NPU_QUANT_WORD(0, 1, -128, 127));  // misaligned
-  Op(NPU_START, NPU_MODE_REQUANT_I8, 0);
-  Op(NPU_WAIT, NPU_WAIT_BLOCK, 0);
-  Op(NPU_SET_QUANT, (uintptr_t)t, NPU_QUANT_WORD(0, 1, 5, -5));  // min > max
-  Op(NPU_START, NPU_MODE_REQUANT_I8, 0);
-  Op(NPU_WAIT, NPU_WAIT_BLOCK, 0);
-  Op(NPU_SET_C, (uintptr_t)c, 36);  // ldc < N
-  Op(NPU_SET_QUANT, (uintptr_t)t, NPU_QUANT_WORD(-3, 1, -100, 90));
-  Op(NPU_START, NPU_MODE_REQUANT_I8, 0);
-  Op(NPU_WAIT, NPU_WAIT_BLOCK, 0);
-  Op(NPU_SET_C, (uintptr_t)c, 40);
-  Op(NPU_START, NPU_MODE_REQUANT_I8, 0);
-  Op(NPU_WAIT, NPU_WAIT_BLOCK, 0);
-  Op(NPU_SET_C, (uintptr_t)c, 160);
-  Op(NPU_START, NPU_MODE_RAW_I32, 0);
-  Op(NPU_WAIT, NPU_WAIT_BLOCK, 0);
-  Op(NPU_SET_C, (uintptr_t)c + 4, 44);
-  Op(NPU_SET_QUANT, (uintptr_t)t, NPU_QUANT_WORD(9, 0, -128, 127));  // per-tensor now
-  Op(NPU_START, NPU_MODE_REQUANT_I8, 0);
-  Op(NPU_WAIT, NPU_WAIT_BLOCK, 0);
+  Op(NPU_OP_SET_SHAPE, 16, (40u << 16) | 20);
+  Op(NPU_OP_SET_A, (uintptr_t)a, 20);
+  Op(NPU_OP_SET_B, (uintptr_t)b, 20);
+  Op(NPU_OP_SET_C, (uintptr_t)c, 160);
+  Op(NPU_OP_SET_OFFSET, 7, (uintptr_t)(uint32_t)-3);
+  Op(NPU_OP_SET_QUANT, (uintptr_t)t + 2, NPU_QUANT_WORD(0, 1, -128, 127));  // misaligned
+  Op(NPU_OP_START, NPU_MODE_REQUANT_I8, 0);
+  Op(NPU_OP_WAIT, NPU_WAIT_BLOCK, 0);
+  Op(NPU_OP_SET_QUANT, (uintptr_t)t, NPU_QUANT_WORD(0, 1, 5, -5));  // min > max
+  Op(NPU_OP_START, NPU_MODE_REQUANT_I8, 0);
+  Op(NPU_OP_WAIT, NPU_WAIT_BLOCK, 0);
+  Op(NPU_OP_SET_C, (uintptr_t)c, 36);  // ldc < N
+  Op(NPU_OP_SET_QUANT, (uintptr_t)t, NPU_QUANT_WORD(-3, 1, -100, 90));
+  Op(NPU_OP_START, NPU_MODE_REQUANT_I8, 0);
+  Op(NPU_OP_WAIT, NPU_WAIT_BLOCK, 0);
+  Op(NPU_OP_SET_C, (uintptr_t)c, 40);
+  Op(NPU_OP_START, NPU_MODE_REQUANT_I8, 0);
+  Op(NPU_OP_WAIT, NPU_WAIT_BLOCK, 0);
+  Op(NPU_OP_SET_C, (uintptr_t)c, 160);
+  Op(NPU_OP_START, NPU_MODE_RAW_I32, 0);
+  Op(NPU_OP_WAIT, NPU_WAIT_BLOCK, 0);
+  Op(NPU_OP_SET_C, (uintptr_t)c + 4, 44);
+  Op(NPU_OP_SET_QUANT, (uintptr_t)t, NPU_QUANT_WORD(9, 0, -128, 127));  // per-tensor now
+  Op(NPU_OP_START, NPU_MODE_REQUANT_I8, 0);
+  Op(NPU_OP_WAIT, NPU_WAIT_BLOCK, 0);
 
   Requant("mode 1 tiny: M=1 N=1 K=1", 1, 1, 1, 0, 0, -128, 127, 0, 0, 0, false);
   Requant("mode 1 per-channel, N%4 != 0 (partial words): M=7 N=37 K=9", 7, 37, 9, 1, -5,
@@ -388,7 +388,8 @@ void Write(const std::string& dir) {
   for (const Entry& e : program) {
     uint32_t rs1 = (uint32_t)e.rs1;
     if (e.region >= 0) rs1 = kBase + regions[e.region].dev;
-    else if (((e.kind >= NPU_SET_A && e.kind <= NPU_SET_C) || e.kind == NPU_SET_QUANT) &&
+    else if ((e.kind == NPU_OP_SET_A || e.kind == NPU_OP_SET_B ||
+              e.kind == NPU_OP_SET_C || e.kind == NPU_OP_SET_QUANT) &&
              e.rs1 > 0xFFFFFFFFu)
       rs1 = kBase + (uint32_t)(e.rs1 & 0xFFF);  // never used by a good START
     fprintf(fp, "%08x\n%08x\n%08x\n%08x\n", e.kind, rs1, (uint32_t)e.rs2, e.out);

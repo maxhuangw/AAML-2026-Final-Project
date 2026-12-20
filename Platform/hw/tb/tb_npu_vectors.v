@@ -60,10 +60,10 @@ module tb_npu_vectors;
 
     reg [31:0] result;
     integer wait_cycles;
-    task npu(input [2:0] f3, input [31:0] a, input [31:0] b);
+    task npu(input [9:0] opcode, input [31:0] a, input [31:0] b);
         begin
             @(negedge clk);
-            funct7 = 32'h40; funct3 = {1'b0, f3}; rs1 = a; rs2 = b; start = 1;
+            funct7 = {25'd0, opcode[9:3]}; funct3 = {1'b0, opcode[2:0]}; rs1 = a; rs2 = b; start = 1;
             @(negedge clk);
             start = 0;
             wait_cycles = 0;
@@ -110,17 +110,17 @@ module tb_npu_vectors;
                 cur_case = a1;
                 $display("case %0d", cur_case);
             end else begin
-                if (kind == 0) begin shape_m = a1; shape_nk = a2; end
-                if (kind == 6) t_start = $time;
-                npu(kind[2:0], a1, a2);
+                if (kind == 32'h201) begin shape_m = a1; shape_nk = a2; end
+                if (kind == 32'h21d) t_start = $time;
+                npu(kind[9:0], a1, a2);
                 n_ops = n_ops + 1;
                 if (result !== want) begin
                     failures = failures + 1;
-                    $display("FAIL case %0d op %0d (funct3=%0d rs1=%08x rs2=%08x): got %0d want %0d",
+                    $display("FAIL case %0d op %0d (opcode=%03x rs1=%08x rs2=%08x): got %0d want %0d",
                              cur_case, n_ops, kind, a1, a2, result, want);
                 end
-                if (kind == 6 && want == 0) n_starts = n_starts + 1;
-                if (kind == 7 && a1 == 0) begin
+                if (kind == 32'h21d && want == 0) n_starts = n_starts + 1;
+                if (kind == 32'h225 && a1 == 0) begin
                     // Apply the emulator's changes, then compare everything.
                     cnt = patch[pp]; pp = pp + 1;
                     for (i = 0; i < cnt; i = i + 1)
