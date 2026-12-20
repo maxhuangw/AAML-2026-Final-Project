@@ -63,5 +63,7 @@
 |---|---|---|---|---|---|
 | 官方範例 | 純軟體 | 65 MHz | 約 526 億 | 約 809,780 | 模板 README |
 | 2026-12-19 | v1-basic | 65 MHz | 約 41.1 億（5 筆合計 20,546,673,810） | 約 63,200 | 上板 5/5 PASS；FC + BMM 用 NPU（mode 0）；WNS +0.016 ns（CPU 路徑），NPU 最差 +0.561 ns；SoC LUT 60.5%、BRAM 83/135、DSP 132/240 |
+| 2026-12-20 | f7c5c73 + 方案 A（未 commit 的試驗） | 70 MHz | 約 42.8 億（5 筆合計 21,414,470,646） | 約 61,184 | 上板 5/5 PASS；仍是 mode 0；WNS +0.176 ns。cycles +4.2%，時間 −3.2% |
+| 2026-12-20 | 方案 A + 70 MHz + driver mode 1（bf1325c） | 70 MHz | 約 36.5 億（5 筆合計 18,254,912,297） | 約 52,157 | 上板 5/5 PASS；FC + BMM 都走 mode 1，P×V 轉置併入打包；WNS +0.176 ns、WHS +0.007 ns；LUT 61.6%、BRAM 92/135、DSP 136/240。和 v1-basic 比時間 −17.5% |
 
 注意：用 Vivado 2025.1 build 時，它會把 `Platform/hw/srcs/sources_1/bd/` 底下的 `.bd` 和 `.xci` 自動改寫成 2025.1 格式。這些檔案屬於助教規定不能改的 block design，**不要 commit**。build 完請執行 `git checkout -- Platform/hw/srcs/sources_1/bd` 還原。
