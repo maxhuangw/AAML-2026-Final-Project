@@ -82,6 +82,8 @@ int g_cursor = 0;
 int g_active_chain = -1;
 int g_stage = -1;
 int8_t g_v2[kMaxRows];
+// RunOutput: (rs, m) << 16 | row, sorted so rows sharing pass 1 are adjacent.
+uint32_t g_row_order[kMaxRows];
 int8_t g_y[kMaxElements];
 // Per-column s and c of the row being normalized (RunOutput).
 int8_t g_col_s[kMaxElements];
@@ -630,9 +632,24 @@ TfLiteStatus RunOutput(TfLiteContext* context, const Chain& c, int chain) {
   const auto y_fn = [q_y](int32_t k, int32_t v) { return AddSubS<+1>(v, k, q_y); };
   // beta is a per-chain constant: make its rows of c ready up front.
   for (int j = 0; j < depth; ++j) Row(t.c, beta[j], c_fn);
-  for (int r = 0; r < c.rows; ++r) {
+  // Pass 1 depends only on the row's (rs, m). On the model about two thirds
+  // of the rows repeat an earlier pair, so visit rows sorted by that pair
+  // and redo pass 1 only when it changes. Rows are independent outputs.
+  const int rows = c.rows;
+  for (int i = 0; i < rows; ++i) {
+    const uint16_t key = static_cast<uint16_t>(((rs[i] + 128) << 8) | (m[i] + 128));
+    g_row_order[i] = static_cast<uint32_t>(key) << 16 | static_cast<uint32_t>(i);
+  }
+  std::sort(g_row_order, g_row_order + rows);
+  uint32_t last_key = ~0u;
+  for (int i = 0; i < rows; ++i) {
+    const int r = static_cast<int>(g_row_order[i] & 0xffffu);
+    const uint32_t key = g_row_order[i] >> 16;
     const int8_t* row = x + r * depth;
     int8_t* out = g_y + r * depth;
+    if (key == last_key) goto pass2;
+    last_key = key;
+    {
     const int8_t* s_row = Row(t.s, rs[r], s_fn) + 128;  // s = s_row[gamma]
     const int8_t* b_row = Row(t.b, m[r], b_fn) + 128;   // b = b_row[s]
     // Pass 1: s and c per column (they do not depend on x), and the rows of
@@ -645,6 +662,8 @@ TfLiteStatus RunOutput(TfLiteContext* context, const Chain& c, int chain) {
       if (!t.a.ready[s + 128]) Fill(t.a, s, a_fn);
       if (!t.y.ready[cc + 128]) Fill(t.y, cc, y_fn);
     }
+    }
+  pass2:
     // Pass 2: two lookups per element, no checks.
     for (int j = 0; j < depth; ++j) {
       const int8_t a = t.a.v[g_col_s[j] + 128][row[j] + 128];
