@@ -17,14 +17,13 @@ make -C tools check
 make -s -C tools model-ops
 ```
 
-第一次建置韌體時，將範例設定複製成自己的 `Platform/sw/project.mk`。範例會選擇預設 BERT 模型、現有的 `bert_stream_fe` profile 和 8,000,000-byte tensor arena。請先將課程提供的 RISC-V toolchain 放入 PATH。
+repo 已附 [Platform/sw/project.mk](Platform/sw/project.mk)（以 `git add -f` 加入，因為模板的 `.gitignore` 排除這個檔案）。它選擇預設 BERT 模型、`bert_stream_fe` profile 和 8,000,000-byte tensor arena，所以 clone 後不需要再複製設定。請先將課程提供的 RISC-V toolchain 放入 PATH。`project.mk.example` 是模板原版，保留不動。
 
 ```sh
-cp Platform/sw/project.mk.example Platform/sw/project.mk
 make -C Platform sw_build
 ```
 
-有 Vivado 和 Arty A7 時，依課程流程執行 `make -C Platform prog`、`make -C Platform run`，再從主選單選 `t` 進行模型驗證。助教會帶入預設模型設定。若團隊之後加入評測必需的自訂編譯設定，再以 `git add -f Platform/sw/project.mk` 將設定納入 repo。
+有 Vivado 和 Arty A7 時，依課程流程執行 `make -C Platform prog`、`make -C Platform run`，再從主選單選 `t` 進行模型驗證。
 
 ## 實作入口
 
@@ -36,10 +35,10 @@ make -C Platform sw_build
 
 ## Additional Comment
 
-目前採用官方預設 BERT 模型。開發軟體時可用以下指令建置 emulator 版，與硬體版使用不同的建置目錄。
+目前採用官方預設 BERT 模型。建置設定在 repo 內的 `Platform/sw/project.mk`（BERT、`bert_stream_fe`、tensor arena 8,000,000），clone 後直接 `make prog && make run` 即可。開發軟體時可用以下指令建置 emulator 版，與硬體版使用不同的建置目錄。
 
 ```sh
-make -C Platform/sw PROJECT_CONFIG=project.mk.example USE_SOFTWARE_CFU=1 BUILD_DIR="$PWD/Platform/build/sw-emulator"
+make -C Platform/sw USE_SOFTWARE_CFU=1 BUILD_DIR="$PWD/Platform/build/sw-emulator"
 ```
 
 硬體版用 `USE_SOFTWARE_CFU=0`，需要支援 v1 GEMM 指令的 NPU。遇到不支援的尺寸或 NPU 回傳錯誤時，kernel 會重新用原本的 TFLM 參考實作計算。
