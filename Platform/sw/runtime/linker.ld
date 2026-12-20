@@ -40,6 +40,12 @@ SECTIONS
         . = ALIGN(4);
         _bss_start = .;
         __bss_start = .;
+        /* Small zero-initialized globals (<= 8 bytes, e.g. counters) go to
+           .sbss. They must sit between __bss_start and __bss_end so crt0
+           clears them; otherwise they start with whatever an earlier
+           program left in DDR. */
+        *(.sbss .sbss.* .gnu.linkonce.sb.*)
+        *(.scommon)
         *(.bss .bss.*)
         *(COMMON)
         . = ALIGN(4);

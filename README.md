@@ -42,3 +42,5 @@ make -C Platform/sw USE_SOFTWARE_CFU=1 BUILD_DIR="$PWD/Platform/build/sw-emulato
 ```
 
 硬體版用 `USE_SOFTWARE_CFU=0`，需要支援 v1 GEMM 指令的 NPU。遇到不支援的尺寸或 NPU 回傳錯誤時，kernel 會重新用原本的 TFLM 參考實作計算。
+
+**對模板 linker script 的修正**：[Platform/sw/runtime/linker.ld](Platform/sw/runtime/linker.ld) 把 `.sbss`（≤ 8 bytes 的未初始化全域變數）放進 `.bss`，讓 crt0 開機時一起清成 0。模板原本只清 `.bss`，`.sbss` 裡的變數初值會是 DDR 中上一個程式的殘留值。記憶體配置不變：DDR 起點與大小、stack、heap 都和模板相同。
