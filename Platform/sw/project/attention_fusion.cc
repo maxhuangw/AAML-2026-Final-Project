@@ -1,0 +1,505 @@
+#include "attention_fusion.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+
+#include "tensorflow/lite/kernels/internal/common.h"
+#include "tensorflow/lite/kernels/internal/reference/integer_ops/add.h"
+#include "tensorflow/lite/kernels/internal/reference/integer_ops/mul.h"
+#include "tensorflow/lite/kernels/internal/types.h"
+#include "tensorflow/lite/micro/kernels/add.h"
+#include "tensorflow/lite/micro/kernels/kernel_util.h"
+#include "tensorflow/lite/micro/kernels/mul.h"
+#include "tensorflow/lite/micro/micro_context.h"
+
+namespace aaml {
+namespace {
+
+using tflite::ArithmeticParams;
+
+enum Kind { kMul, kAdd, kSoftmax, kKinds };
+enum Role { kNone = -1, kScale = 0, kMask, kBias, kProb };
+
+constexpr int kMaxEntries = 256;
+constexpr int kMaxChains = 32;
+constexpr int kMaxElements = 8 * 128 * 128;
+
+struct Entry {
+  TfLiteNode* node;
+  Kind kind;
+  int in0, in1, out;
+  bool in0_const, in1_const;
+  int chain;
+  Role role;
+};
+
+struct Chain {
+  int entry[4];  // indexed by Role
+};
+
+TfLiteRegistration g_original[kKinds];
+Entry g_entries[kMaxEntries];
+int g_entry_count = 0;
+bool g_resolved = false;
+bool g_enabled = true;
+SoftmaxTraceFn g_trace = nullptr;
+Chain g_chains[kMaxChains];
+int g_chain_count = 0;
+int g_softmax_seen = 0;  // trace index within one Invoke
+
+int g_active_chain = -1;
+int g_stage = -1;
+int8_t g_t3[kMaxElements];
+
+const TfLiteEvalTensor* Eval(TfLiteContext* context, int index) {
+  return context->GetEvalTensor(context, index);
+}
+
+int FlatSize(const TfLiteEvalTensor* t) {
+  int n = 1;
+  for (int i = 0; i < t->dims->size; ++i) n *= t->dims->data[i];
+  return n;
+}
+
+bool SameShape(const TfLiteEvalTensor* a, const TfLiteEvalTensor* b) {
+  if (a->dims->size != b->dims->size) return false;
+  for (int i = 0; i < a->dims->size; ++i) {
+    if (a->dims->data[i] != b->dims->data[i]) return false;
+  }
+  return true;
+}
+
+bool IsInt8(const TfLiteEvalTensor* t) {
+  return t != nullptr && t->type == kTfLiteInt8;
+}
+
+bool InputIsConst(TfLiteContext* context, TfLiteNode* node, int i) {
+  tflite::MicroContext* micro_context = tflite::GetMicroContext(context);
+  TfLiteTensor* t = micro_context->AllocateTempInputTensor(node, i);
+  if (t == nullptr) return false;
+  const bool result = t->allocation_type == kTfLiteMmapRo;
+  micro_context->DeallocateTempTfLiteTensor(t);
+  return result;
+}
+
+// ---- Per-element arithmetic, as in add.cc / mul_common.cc. ----
+
+ArithmeticParams AddParams(const tflite::OpDataAdd* d) {
+  ArithmeticParams p = {};
+  p.left_shift = d->left_shift;
+  p.input1_offset = d->input1_offset;
+  p.input1_multiplier = d->input1_multiplier;
+  p.input1_shift = d->input1_shift;
+  p.input2_offset = d->input2_offset;
+  p.input2_multiplier = d->input2_multiplier;
+  p.input2_shift = d->input2_shift;
+  p.output_offset = d->output_offset;
+  p.output_multiplier = d->output_multiplier;
+  p.output_shift = d->output_shift;
+  tflite::SetActivationParams(d->output_activation_min,
+                              d->output_activation_max, &p);
+  return p;
+}
+
+ArithmeticParams MulParams(const tflite::OpDataMul* d) {
+  ArithmeticParams p = {};
+  p.quantized_activation_min = d->output_activation_min;
+  p.quantized_activation_max = d->output_activation_max;
+  p.input1_offset = -d->input1_zero_point;
+  p.input2_offset = -d->input2_zero_point;
+  p.output_offset = d->output_zero_point;
+  p.output_multiplier = d->output_multiplier;
+  p.output_shift = d->output_shift;
+  return p;
+}
+
+int8_t Add(int8_t x, int8_t y, const ArithmeticParams& p) {
+  return tflite::reference_integer_ops::AddFunc(x, y, p);
+}
+
+int8_t Mul(int8_t x, int8_t y, const ArithmeticParams& p) {
+  int8_t out;
+  tflite::reference_integer_ops::MulElementwise(1, p, &x, &y, &out);
+  return out;
+}
+
+// ---- Softmax, reference_ops::Softmax<int8_t, int8_t> with exp() tabulated.
+
+constexpr int kScaledDiffIntegerBits = 5;
+constexpr int kAccumulationIntegerBits = 12;
+using FixedPointScaledDiff =
+    gemmlowp::FixedPoint<int32_t, kScaledDiffIntegerBits>;
+using FixedPointAccum = gemmlowp::FixedPoint<int32_t, kAccumulationIntegerBits>;
+using FixedPoint0 = gemmlowp::FixedPoint<int32_t, 0>;
+
+// Index d + 255 for d = input - row_max in [-255, 0].
+struct ExpTable {
+  int32_t multiplier, left_shift, diff_min;
+  bool used[256];      // d >= diff_min
+  int32_t accum[256];  // Rescale<12>(exp(d)).raw(), 0 when !used
+  int32_t exp0[256];   // exp(d).raw()
+};
+
+constexpr int kMaxTables = 16;
+ExpTable g_tables[kMaxTables];
+int g_table_count = 0;
+
+const ExpTable* TableFor(const tflite::SoftmaxParams& p) {
+  for (int i = 0; i < g_table_count; ++i) {
+    const ExpTable& t = g_tables[i];
+    if (t.multiplier == p.input_multiplier &&
+        t.left_shift == p.input_left_shift && t.diff_min == p.diff_min) {
+      return &t;
+    }
+  }
+  if (g_table_count == kMaxTables) return nullptr;
+  ExpTable& t = g_tables[g_table_count++];
+  t.multiplier = p.input_multiplier;
+  t.left_shift = p.input_left_shift;
+  t.diff_min = p.diff_min;
+  for (int d = -255; d <= 0; ++d) {
+    const int k = d + 255;
+    t.used[k] = d >= p.diff_min;
+    t.accum[k] = 0;
+    t.exp0[k] = 0;
+    if (!t.used[k]) continue;
+    const int32_t rescaled = tflite::MultiplyByQuantizedMultiplierGreaterThanOne(
+        d, p.input_multiplier, p.input_left_shift);
+    const FixedPoint0 e =
+        exp_on_negative_values(FixedPointScaledDiff::FromRaw(rescaled));
+    t.exp0[k] = e.raw();
+    t.accum[k] = gemmlowp::Rescale<kAccumulationIntegerBits>(e).raw();
+  }
+  return &t;
+}
+
+// Output byte per d for the current row; filled on first use in that row.
+int8_t g_row_out[256];
+uint32_t g_row_stamp[256];
+uint32_t g_row_id = 0;
+
+void SoftmaxRows(const ExpTable& t, const int8_t* in, int8_t* out, int rows,
+                 int depth) {
+  for (int r = 0; r < rows; ++r) {
+    const int8_t* x = in + r * depth;
+    int8_t* y = out + r * depth;
+    int max_in_row = -128;
+    for (int c = 0; c < depth; ++c) max_in_row = std::max<int>(max_in_row, x[c]);
+    const int base = 255 - max_in_row;  // table index = x + base
+
+    int32_t sum = 0;  // FixedPointAccum raw; the reference adds without
+                      // saturation
+    for (int c = 0; c < depth; ++c) sum += t.accum[x[c] + base];
+
+    int num_bits_over_unit;
+    const FixedPoint0 shifted_scale = FixedPoint0::FromRaw(tflite::GetReciprocal(
+        sum, kAccumulationIntegerBits, &num_bits_over_unit));
+    const int out_shift = num_bits_over_unit + 31 - 8;
+
+    const uint32_t id = ++g_row_id;
+    for (int c = 0; c < depth; ++c) {
+      const int k = x[c] + base;
+      if (g_row_stamp[k] != id) {
+        int8_t v = -128;
+        if (t.used[k]) {
+          const int32_t unsat = gemmlowp::RoundingDivideByPOT(
+              (shifted_scale * FixedPoint0::FromRaw(t.exp0[k])).raw(),
+              out_shift);
+          v = static_cast<int8_t>(
+              std::max<int32_t>(std::min<int32_t>(unsat - 128, 127), -128));
+        }
+        g_row_out[k] = v;
+        g_row_stamp[k] = id;
+      }
+      y[c] = g_row_out[k];
+    }
+  }
+}
+
+// Runs the table softmax from `in` into the node's output. Returns false
+// when this node is not a case it handles (the caller falls back).
+bool FastSoftmax(TfLiteContext* context, TfLiteNode* node, const int8_t* in) {
+  const TfLiteEvalTensor* input = tflite::micro::GetEvalInput(context, node, 0);
+  TfLiteEvalTensor* output = tflite::micro::GetEvalOutput(context, node, 0);
+  if (!IsInt8(input) || !IsInt8(output) || node->user_data == nullptr ||
+      input->dims->size < 1 || !SameShape(input, output)) {
+    return false;
+  }
+  const tflite::SoftmaxParams& p =
+      *static_cast<const tflite::SoftmaxParams*>(node->user_data);
+  const ExpTable* t = TableFor(p);
+  const int depth = input->dims->data[input->dims->size - 1];
+  // 255 * 2^19 per element must not overflow the int32 sum.
+  if (t == nullptr || depth <= 0 || depth > 4096) return false;
+  const int rows = FlatSize(input) / depth;
+  SoftmaxRows(*t, in != nullptr ? in : input->data.int8, output->data.int8,
+              rows, depth);
+  return true;
+}
+
+// ---- Chain detection. ----
+
+int ProducerOf(int tensor) {
+  for (int i = 0; i < g_entry_count; ++i) {
+    if (g_entries[i].out == tensor) return i;
+  }
+  return -1;
+}
+
+// Readers among the recorded MUL/ADD/SOFTMAX ops. Other op kinds are not
+// recorded; for this model the tensors checked here have one reader each
+// (verified from the flatbuffer).
+int ReaderCount(int tensor) {
+  int n = 0;
+  for (int i = 0; i < g_entry_count; ++i) {
+    n += (g_entries[i].in0 == tensor) + (g_entries[i].in1 == tensor);
+  }
+  return n;
+}
+
+bool IsScalarConst(TfLiteContext* context, int tensor) {
+  const TfLiteEvalTensor* t = Eval(context, tensor);
+  return IsInt8(t) && FlatSize(t) == 1;
+}
+
+bool MatchChain(TfLiteContext* context, int softmax, Chain* c) {
+  const Entry& es = g_entries[softmax];
+  const int bias = ProducerOf(es.in0);
+  if (bias < 0) return false;
+  const Entry& eb = g_entries[bias];
+  if (eb.kind != kAdd || !eb.in1_const || eb.in0_const ||
+      ReaderCount(eb.out) != 1 || !IsScalarConst(context, eb.in1)) {
+    return false;
+  }
+  const int mask = ProducerOf(eb.in0);
+  if (mask < 0) return false;
+  const Entry& em = g_entries[mask];
+  if (em.kind != kAdd || em.in0_const || ReaderCount(em.out) != 1) return false;
+  const int scale = ProducerOf(em.in0);
+  if (scale < 0) return false;
+  const Entry& ec = g_entries[scale];
+  if (ec.kind != kMul || ec.in0_const || !ec.in1_const ||
+      ReaderCount(ec.out) != 1 || !IsScalarConst(context, ec.in1)) {
+    return false;
+  }
+  // Execution order: scale, mask, bias, softmax.
+  if (!(ec.node < em.node && em.node < eb.node && eb.node < es.node)) {
+    return false;
+  }
+  const TfLiteEvalTensor* scores = Eval(context, ec.in0);
+  const TfLiteEvalTensor* t1 = Eval(context, ec.out);
+  const TfLiteEvalTensor* m = Eval(context, em.in1);
+  const TfLiteEvalTensor* t2 = Eval(context, em.out);
+  const TfLiteEvalTensor* t3 = Eval(context, eb.out);
+  if (!IsInt8(scores) || !IsInt8(t1) || !IsInt8(m) || !IsInt8(t2) ||
+      !IsInt8(t3) || !SameShape(scores, t1) || !SameShape(t1, t2) ||
+      !SameShape(t2, t3) || t1->dims->size < 1) {
+    return false;
+  }
+  const int n = FlatSize(t1);
+  const int depth = t1->dims->data[t1->dims->size - 1];
+  // Mask: same shape as t1, or one value per column ([1, ..., 1, depth]).
+  const bool full = SameShape(m, t1);
+  const bool per_column = FlatSize(m) == depth &&
+                          m->dims->size >= 1 &&
+                          m->dims->data[m->dims->size - 1] == depth;
+  if (n > kMaxElements || !(full || per_column)) return false;
+  c->entry[kScale] = scale;
+  c->entry[kMask] = mask;
+  c->entry[kBias] = bias;
+  c->entry[kProb] = softmax;
+  return true;
+}
+
+void Resolve(TfLiteContext* context) {
+  g_chain_count = 0;
+  for (int i = 0; i < g_entry_count; ++i) {
+    g_entries[i].chain = -1;
+    g_entries[i].role = kNone;
+  }
+  for (int i = 0; i < g_entry_count && g_chain_count < kMaxChains; ++i) {
+    if (g_entries[i].kind != kSoftmax) continue;
+    Chain c;
+    if (!MatchChain(context, i, &c)) continue;
+    bool taken = false;
+    for (int r = 0; r < 4; ++r) taken |= g_entries[c.entry[r]].chain >= 0;
+    if (taken) continue;
+    for (int r = 0; r < 4; ++r) {
+      g_entries[c.entry[r]].chain = g_chain_count;
+      g_entries[c.entry[r]].role = static_cast<Role>(r);
+    }
+    g_chains[g_chain_count++] = c;
+  }
+  g_resolved = true;
+}
+
+Entry* Find(TfLiteNode* node) {
+  for (int i = 0; i < g_entry_count; ++i) {
+    if (g_entries[i].node == node) return &g_entries[i];
+  }
+  return nullptr;
+}
+
+// t3 for every element: one 256-entry table per mask byte in use.
+int8_t g_lut[256][256];
+bool g_lut_ready[256];
+
+TfLiteStatus RunScores(TfLiteContext* context, const Chain& c) {
+  const Entry& ec = g_entries[c.entry[kScale]];
+  const Entry& em = g_entries[c.entry[kMask]];
+  const Entry& eb = g_entries[c.entry[kBias]];
+  const TfLiteEvalTensor* scores = Eval(context, ec.in0);
+  const TfLiteEvalTensor* mask = Eval(context, em.in1);
+  const int8_t c0 = Eval(context, ec.in1)->data.int8[0];
+  const int8_t c2 = Eval(context, eb.in1)->data.int8[0];
+  const ArithmeticParams p1 =
+      MulParams(static_cast<const tflite::OpDataMul*>(ec.node->user_data));
+  const ArithmeticParams p2 =
+      AddParams(static_cast<const tflite::OpDataAdd*>(em.node->user_data));
+  const ArithmeticParams p3 =
+      AddParams(static_cast<const tflite::OpDataAdd*>(eb.node->user_data));
+
+  int8_t t1[256];
+  for (int x = -128; x < 128; ++x) t1[x + 128] = Mul(x, c0, p1);
+  std::memset(g_lut_ready, 0, sizeof(g_lut_ready));
+
+  const int n = FlatSize(scores);
+  const int depth = scores->dims->data[scores->dims->size - 1];
+  const bool per_column = FlatSize(mask) != n;
+  const int8_t* s = scores->data.int8;
+  const int8_t* mk = mask->data.int8;
+  for (int i = 0; i < n; ++i) {
+    const int8_t mv = mk[per_column ? i % depth : i];
+    int8_t* lut = g_lut[mv + 128];
+    if (!g_lut_ready[mv + 128]) {
+      for (int x = 0; x < 256; ++x) lut[x] = Add(Add(t1[x], mv, p2), c2, p3);
+      g_lut_ready[mv + 128] = true;
+    }
+    g_t3[i] = lut[s[i] + 128];
+  }
+  return kTfLiteOk;
+}
+
+TfLiteStatus SoftmaxOriginalOrFast(TfLiteContext* context, TfLiteNode* node,
+                                   const int8_t* in) {
+  if (g_enabled && FastSoftmax(context, node, in)) return kTfLiteOk;
+  if (in != nullptr) return kTfLiteError;  // the input tensor was not written
+  return g_original[kSoftmax].invoke(context, node);
+}
+
+void TraceSoftmax(TfLiteContext* context, TfLiteNode* node) {
+  if (g_trace == nullptr) return;
+  const TfLiteEvalTensor* out = tflite::micro::GetEvalOutput(context, node, 0);
+  g_trace(g_softmax_seen++, out->data.int8, FlatSize(out));
+}
+
+TfLiteStatus Invoke(Kind kind, TfLiteContext* context, TfLiteNode* node) {
+  if (!g_resolved) Resolve(context);
+  Entry* e = Find(node);
+  const bool fused = g_enabled && e != nullptr && e->chain >= 0;
+  if (!fused) {
+    TfLiteStatus status;
+    if (kind == kSoftmax) {
+      status = SoftmaxOriginalOrFast(context, node, nullptr);
+      if (status == kTfLiteOk) TraceSoftmax(context, node);
+    } else {
+      status = g_original[kind].invoke(context, node);
+    }
+    return status;
+  }
+  const bool starts = e->role == kScale;
+  if (!starts && (g_active_chain != e->chain || g_stage != e->role - 1)) {
+    return kTfLiteError;
+  }
+  g_active_chain = e->chain;
+  g_stage = e->role;
+  switch (e->role) {
+    case kScale:
+      return RunScores(context, g_chains[e->chain]);
+    case kProb: {
+      g_active_chain = -1;
+      g_stage = -1;
+      const TfLiteStatus status = SoftmaxOriginalOrFast(context, node, g_t3);
+      if (status == kTfLiteOk) TraceSoftmax(context, node);
+      return status;
+    }
+    default:
+      return kTfLiteOk;  // kMask, kBias: folded into the table
+  }
+}
+
+TfLiteStatus Prepare(Kind kind, TfLiteContext* context, TfLiteNode* node) {
+  const TfLiteStatus status = g_original[kind].prepare(context, node);
+  if (status != kTfLiteOk) return status;
+  bool seen = false;
+  for (int i = 0; i < g_entry_count; ++i) seen |= g_entries[i].node == node;
+  if (g_resolved || seen) {
+    g_entry_count = 0;
+    g_resolved = false;
+  }
+  g_active_chain = -1;
+  g_stage = -1;
+  if (g_entry_count >= kMaxEntries || node->outputs->size != 1 ||
+      node->inputs->size < 1 || node->inputs->size > 2) {
+    return kTfLiteOk;  // not recorded: never fused
+  }
+  Entry& e = g_entries[g_entry_count++];
+  e.node = node;
+  e.kind = kind;
+  e.in0 = node->inputs->data[0];
+  e.in1 = node->inputs->size > 1 ? node->inputs->data[1] : -1;
+  e.out = node->outputs->data[0];
+  e.in0_const = InputIsConst(context, node, 0);
+  e.in1_const = node->inputs->size > 1 && InputIsConst(context, node, 1);
+  e.chain = -1;
+  e.role = kNone;
+  return kTfLiteOk;
+}
+
+template <Kind K>
+TfLiteStatus PrepareK(TfLiteContext* context, TfLiteNode* node) {
+  return Prepare(K, context, node);
+}
+
+template <Kind K>
+TfLiteStatus InvokeK(TfLiteContext* context, TfLiteNode* node) {
+  return Invoke(K, context, node);
+}
+
+template <Kind K>
+TfLiteRegistration Wrap(const TfLiteRegistration& original) {
+  g_original[K] = original;
+  TfLiteRegistration r = original;
+  r.prepare = PrepareK<K>;
+  r.invoke = InvokeK<K>;
+  return r;
+}
+
+}  // namespace
+
+TfLiteRegistration WrapAttentionMul(const TfLiteRegistration& original) {
+  return Wrap<kMul>(original);
+}
+TfLiteRegistration WrapAttentionAdd(const TfLiteRegistration& original) {
+  return Wrap<kAdd>(original);
+}
+TfLiteRegistration WrapAttentionSoftmax(const TfLiteRegistration& original) {
+  return Wrap<kSoftmax>(original);
+}
+
+void SetAttentionFusionEnabled(bool enabled) {
+  g_enabled = enabled;
+  g_resolved = false;
+  g_active_chain = -1;
+  g_stage = -1;
+}
+
+int AttentionFusedChainCount() { return g_chain_count; }
+
+void SetSoftmaxTrace(SoftmaxTraceFn fn) {
+  g_trace = fn;
+  g_softmax_seen = 0;
+}
+
+}  // namespace aaml

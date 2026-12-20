@@ -210,6 +210,74 @@ inline int8_t MeanOfRow(const tflite::OpDataReduce* d, int32_t sum,
   return static_cast<int8_t>(result);
 }
 
+// ---- Hot-loop forms of the same formulas. ----
+// The struct-by-reference helpers above force a reload of every parameter
+// after each int8 store (char stores may alias anything). These take the
+// same values by value, so they live in registers; the arithmetic is the
+// same TFLM call sequence.
+
+struct MulQ {
+  int32_t in1, in2, out, mult, lo, hi;
+  int shift;
+};
+struct AddQ {  // also used for SUB, with the sign of input 2 flipped
+  int32_t in1, in2, out, m1, m2, mo, lo, hi;
+  int s1, s2, so, left;
+};
+
+MulQ MakeMulQ(const ArithmeticParams& p) {
+  MulQ q;
+  q.in1 = p.input1_offset; q.in2 = p.input2_offset; q.out = p.output_offset;
+  q.mult = p.output_multiplier; q.shift = p.output_shift;
+  q.lo = p.quantized_activation_min; q.hi = p.quantized_activation_max;
+  return q;
+}
+AddQ MakeAddQ(const ArithmeticParams& p) {
+  AddQ q;
+  q.in1 = p.input1_offset; q.in2 = p.input2_offset; q.out = p.output_offset;
+  q.m1 = p.input1_multiplier; q.s1 = p.input1_shift;
+  q.m2 = p.input2_multiplier; q.s2 = p.input2_shift;
+  q.mo = p.output_multiplier; q.so = p.output_shift;
+  q.left = p.left_shift;
+  q.lo = p.quantized_activation_min; q.hi = p.quantized_activation_max;
+  return q;
+}
+
+// reference_integer_ops::MulElementwise, one element.
+inline int8_t MulS(int32_t x, int32_t y, const MulQ q) {
+  const int32_t v = q.out + tflite::MultiplyByQuantizedMultiplier(
+                                (q.in1 + x) * (q.in2 + y), q.mult, q.shift);
+  return static_cast<int8_t>(std::min(q.hi, std::max(q.lo, v)));
+}
+
+// reference_integer_ops::AddFunc (kSign = +1) and
+// reference_ops::SubElementwise (kSign = -1), one element.
+template <int kSign>
+inline int8_t AddSubS(int32_t x, int32_t y, const AddQ q) {
+  const int32_t a = tflite::MultiplyByQuantizedMultiplierSmallerThanOneExp(
+      (q.in1 + x) * (1 << q.left), q.m1, q.s1);
+  const int32_t b = tflite::MultiplyByQuantizedMultiplierSmallerThanOneExp(
+      (q.in2 + y) * (1 << q.left), q.m2, q.s2);
+  const int32_t raw = kSign > 0 ? a + b : a - b;
+  const int32_t v =
+      tflite::MultiplyByQuantizedMultiplierSmallerThanOneExp(raw, q.mo, q.so) +
+      q.out;
+  return static_cast<int8_t>(std::min(q.hi, std::max(q.lo, v)));
+}
+
+// SquaredDifference above, one element.
+inline int8_t SquaredDifferenceS(int32_t x, int32_t y, const AddQ q) {
+  const int32_t a = tflite::MultiplyByQuantizedMultiplierSmallerThanOneExp(
+      (q.in1 + x) * (1 << q.left), q.m1, q.s1);
+  const int32_t b = tflite::MultiplyByQuantizedMultiplierSmallerThanOneExp(
+      (q.in2 + y) * (1 << q.left), q.m2, q.s2);
+  const int32_t d = a - b;
+  const int32_t v =
+      tflite::MultiplyByQuantizedMultiplierSmallerThanOneExp(d * d, q.mo, q.so) +
+      q.out;
+  return static_cast<int8_t>(std::min(q.hi, std::max(q.lo, v)));
+}
+
 // ---- Chain detection. ----
 
 int ProducerOf(int tensor) {
@@ -430,6 +498,7 @@ TfLiteStatus RunStats(TfLiteContext* context, const Chain& c) {
           ->arithmetic_params;
   const ArithmeticParams add_eps =
       AddParams(static_cast<const tflite::OpDataAdd*>(eeps.node->user_data));
+  const AddQ sdq = MakeAddQ(sd);
   const int depth = c.depth;
   for (int r = 0; r < c.rows; ++r) {
     const int8_t* row = x + r * depth;
@@ -438,7 +507,7 @@ TfLiteStatus RunStats(TfLiteContext* context, const Chain& c) {
     const int8_t mean = MeanOfRow(mean_x, sum, depth);
     m[r] = mean;
     int32_t sum_sq = 0;
-    for (int j = 0; j < depth; ++j) sum_sq += SquaredDifference(row[j], mean, sd);
+    for (int j = 0; j < depth; ++j) sum_sq += SquaredDifferenceS(row[j], mean, sdq);
     const int8_t var = MeanOfRow(mean_d, sum_sq, depth);
     g_v2[r] = Add(var, eps, add_eps);
   }
@@ -466,17 +535,19 @@ TfLiteStatus RunOutput(TfLiteContext* context, const Chain& c) {
       SubParams(static_cast<const tflite::OpDataSub*>(eb.node->user_data));
   const ArithmeticParams p_y =
       AddParams(static_cast<const tflite::OpDataAdd*>(eo.node->user_data));
+  const MulQ q_s = MakeMulQ(p_s), q_a = MakeMulQ(p_a), q_b = MakeMulQ(p_b);
+  const AddQ q_c = MakeAddQ(p_c), q_y = MakeAddQ(p_y);
   const int depth = c.depth;
   for (int r = 0; r < c.rows; ++r) {
     const int8_t* row = x + r * depth;
     int8_t* out = g_y + r * depth;
-    const int8_t rs_r = rs[r], m_r = m[r];
+    const int32_t rs_r = rs[r], m_r = m[r];
     for (int j = 0; j < depth; ++j) {
-      const int8_t s = Mul(rs_r, gamma[j], p_s);
-      const int8_t a = Mul(row[j], s, p_a);
-      const int8_t b = Mul(m_r, s, p_b);
-      const int8_t cc = Sub(beta[j], b, p_c);
-      out[j] = Add(a, cc, p_y);
+      const int8_t s = MulS(rs_r, gamma[j], q_s);
+      const int8_t a = MulS(row[j], s, q_a);
+      const int8_t b = MulS(m_r, s, q_b);
+      const int8_t cc = AddSubS<-1>(beta[j], b, q_c);
+      out[j] = AddSubS<+1>(a, cc, q_y);
     }
   }
   return kTfLiteOk;
