@@ -86,7 +86,12 @@ bool RunTile(const int8_t* a, const int8_t* b, int m, int n, int k, int lda,
   if (cfu_raw_op(NPU_STATE, NPU_FUNCT7_START, mode, 0) != NPU_OK) {
     return false;
   }
-  const uint32_t status = cfu_raw_op(NPU_STATE, NPU_FUNCT7_WAIT, NPU_WAIT_BLOCK, 0);
+  // Poll instead of WAIT(BLOCK): on the board a blocking WAIT hung the first
+  // FC for some firmware layouts (3 of 3 runs), while polling ran 5/5.
+  uint32_t status;
+  do {
+    status = cfu_raw_op(NPU_STATE, NPU_FUNCT7_WAIT, NPU_WAIT_POLL, 0);
+  } while (status & NPU_POLL_BUSY);
   InvalidateOutput(c, output_bytes);
   return status == NPU_OK;
 }

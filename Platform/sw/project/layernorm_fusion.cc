@@ -278,6 +278,56 @@ inline int8_t SquaredDifferenceS(int32_t x, int32_t y, const AddQ q) {
   return static_cast<int8_t>(std::min(q.hi, std::max(q.lo, v)));
 }
 
+// ---- Lookup tables. ----
+// Every per-element op above maps two int8 inputs to one int8 output with
+// parameters fixed per node, so it is memoized as a 256 x 256 table. A
+// table is filled one row (one value of the first key) at a time, the first
+// time that row is needed, with the same function the direct path calls.
+// The bytes are identical to the direct path for any input.
+
+struct Table {
+  int8_t v[256][256];  // v[key + 128][x + 128]
+  bool ready[256];
+};
+
+// One set per fused chain (up to kMaxTableChains; later chains use the
+// direct path).
+struct ChainTables {
+  Table sd;  // SquaredDifference(x, mean):   key mean,  x
+  Table s;   // MUL(rs, gamma):               key rs,    x gamma
+  Table b;   // MUL(m, s):                    key m,     x s
+  Table c;   // SUB(beta, b):                 key beta,  x b
+  Table a;   // MUL(x, s):                    key s,     x x
+  Table y;   // ADD(a, c):                    key c,     x a
+};
+
+constexpr int kMaxTableChains = 20;
+ChainTables g_tables[kMaxTableChains];
+// Node of each set's chain (its first MEAN). The tables depend only on that
+// chain's op parameters, so they stay valid across Invokes and inputs, and
+// are cleared when a set is handed to a different chain.
+const TfLiteNode* g_table_owner[kMaxTableChains];
+
+void ClaimTables(int chain, const TfLiteNode* owner) {
+  if (chain >= kMaxTableChains || g_table_owner[chain] == owner) return;
+  ChainTables& t = g_tables[chain];
+  for (Table* table : {&t.sd, &t.s, &t.b, &t.c, &t.a, &t.y}) {
+    std::memset(table->ready, 0, sizeof(table->ready));
+  }
+  g_table_owner[chain] = owner;
+}
+
+// Row `key` of `t`, filled with f(key, x) for x in [-128, 127] on first use.
+template <typename F>
+inline const int8_t* Row(Table& t, int32_t key, F f) {
+  int8_t* row = t.v[key + 128];
+  if (!t.ready[key + 128]) {
+    for (int x = -128; x < 128; ++x) row[x + 128] = f(key, x);
+    t.ready[key + 128] = true;
+  }
+  return row;
+}
+
 // ---- Chain detection. ----
 
 int ProducerOf(int tensor) {
@@ -461,6 +511,7 @@ void Resolve(TfLiteContext* context) {
     if (!free_entries) continue;
     const int k = g_chain_count++;
     g_chains[k] = c;
+    ClaimTables(k, g_entries[c.entry[kMeanX]].node);
     for (int r = 0; r < kRoles; ++r) {
       g_entries[c.entry[r]].chain = k;
       g_entries[c.entry[r]].role = static_cast<Role>(r);
@@ -483,7 +534,7 @@ Entry* Find(TfLiteNode* node) {
 
 // ---- Fused evaluation. ----
 
-TfLiteStatus RunStats(TfLiteContext* context, const Chain& c) {
+TfLiteStatus RunStats(TfLiteContext* context, const Chain& c, int chain) {
   const Entry& em = g_entries[c.entry[kMeanX]];
   const Entry& esd = g_entries[c.entry[kSqDiff]];
   const Entry& emd = g_entries[c.entry[kMeanD]];
@@ -500,6 +551,10 @@ TfLiteStatus RunStats(TfLiteContext* context, const Chain& c) {
       AddParams(static_cast<const tflite::OpDataAdd*>(eeps.node->user_data));
   const AddQ sdq = MakeAddQ(sd);
   const int depth = c.depth;
+  Table* sd_table = chain < kMaxTableChains ? &g_tables[chain].sd : nullptr;
+  const auto sd_fn = [sdq](int32_t mean, int32_t v) {
+    return SquaredDifferenceS(v, mean, sdq);
+  };
   for (int r = 0; r < c.rows; ++r) {
     const int8_t* row = x + r * depth;
     int32_t sum = 0;
@@ -507,14 +562,19 @@ TfLiteStatus RunStats(TfLiteContext* context, const Chain& c) {
     const int8_t mean = MeanOfRow(mean_x, sum, depth);
     m[r] = mean;
     int32_t sum_sq = 0;
-    for (int j = 0; j < depth; ++j) sum_sq += SquaredDifferenceS(row[j], mean, sdq);
+    if (sd_table != nullptr) {
+      const int8_t* sq = Row(*sd_table, mean, sd_fn) + 128;
+      for (int j = 0; j < depth; ++j) sum_sq += sq[row[j]];
+    } else {
+      for (int j = 0; j < depth; ++j) sum_sq += SquaredDifferenceS(row[j], mean, sdq);
+    }
     const int8_t var = MeanOfRow(mean_d, sum_sq, depth);
     g_v2[r] = Add(var, eps, add_eps);
   }
   return kTfLiteOk;
 }
 
-TfLiteStatus RunOutput(TfLiteContext* context, const Chain& c) {
+TfLiteStatus RunOutput(TfLiteContext* context, const Chain& c, int chain) {
   const Entry& eg = g_entries[c.entry[kMulGamma]];
   const Entry& ex = g_entries[c.entry[kMulX]];
   const Entry& em = g_entries[c.entry[kMulM]];
@@ -538,16 +598,39 @@ TfLiteStatus RunOutput(TfLiteContext* context, const Chain& c) {
   const MulQ q_s = MakeMulQ(p_s), q_a = MakeMulQ(p_a), q_b = MakeMulQ(p_b);
   const AddQ q_c = MakeAddQ(p_c), q_y = MakeAddQ(p_y);
   const int depth = c.depth;
+  if (chain >= kMaxTableChains) {
+    for (int r = 0; r < c.rows; ++r) {
+      const int8_t* row = x + r * depth;
+      int8_t* out = g_y + r * depth;
+      const int32_t rs_r = rs[r], m_r = m[r];
+      for (int j = 0; j < depth; ++j) {
+        const int8_t s = MulS(rs_r, gamma[j], q_s);
+        const int8_t a = MulS(row[j], s, q_a);
+        const int8_t b = MulS(m_r, s, q_b);
+        const int8_t cc = AddSubS<-1>(beta[j], b, q_c);
+        out[j] = AddSubS<+1>(a, cc, q_y);
+      }
+    }
+    return kTfLiteOk;
+  }
+  // Same five ops, each through its table (see ChainTables).
+  ChainTables& t = g_tables[chain];
+  const auto s_fn = [q_s](int32_t k, int32_t v) { return MulS(k, v, q_s); };
+  const auto b_fn = [q_b](int32_t k, int32_t v) { return MulS(k, v, q_b); };
+  const auto c_fn = [q_c](int32_t k, int32_t v) { return AddSubS<-1>(k, v, q_c); };
+  const auto a_fn = [q_a](int32_t k, int32_t v) { return MulS(v, k, q_a); };
+  const auto y_fn = [q_y](int32_t k, int32_t v) { return AddSubS<+1>(v, k, q_y); };
   for (int r = 0; r < c.rows; ++r) {
     const int8_t* row = x + r * depth;
     int8_t* out = g_y + r * depth;
-    const int32_t rs_r = rs[r], m_r = m[r];
+    const int8_t* s_row = Row(t.s, rs[r], s_fn) + 128;  // s = s_row[gamma]
+    const int8_t* b_row = Row(t.b, m[r], b_fn) + 128;   // b = b_row[s]
     for (int j = 0; j < depth; ++j) {
-      const int8_t s = MulS(rs_r, gamma[j], q_s);
-      const int8_t a = MulS(row[j], s, q_a);
-      const int8_t b = MulS(m_r, s, q_b);
-      const int8_t cc = AddSubS<-1>(beta[j], b, q_c);
-      out[j] = AddSubS<+1>(a, cc, q_y);
+      const int8_t s = s_row[gamma[j]];
+      const int8_t b = b_row[s];
+      const int8_t cc = Row(t.c, beta[j], c_fn)[b + 128];
+      const int8_t a = Row(t.a, s, a_fn)[row[j] + 128];
+      out[j] = Row(t.y, cc, y_fn)[a + 128];
     }
   }
   return kTfLiteOk;
@@ -578,7 +661,7 @@ TfLiteStatus Invoke(Kind kind, TfLiteContext* context, TfLiteNode* node) {
   g_stage = e->role;
   switch (e->role) {
     case kMeanX:
-      return RunStats(context, c);
+      return RunStats(context, c, e->chain);
     case kAddEps: {
       int8_t* v2 = Eval(context, e->out)->data.int8;
       std::memcpy(v2, g_v2, c.rows);
@@ -587,7 +670,7 @@ TfLiteStatus Invoke(Kind kind, TfLiteContext* context, TfLiteNode* node) {
     case kRsqrtV2:
       return g_original[kind].invoke(context, node);
     case kMulGamma:
-      return RunOutput(context, c);
+      return RunOutput(context, c, e->chain);
     case kAddOut: {
       int8_t* y = Eval(context, e->out)->data.int8;
       std::memcpy(y, g_y, static_cast<size_t>(c.rows) * c.depth);
@@ -610,6 +693,8 @@ TfLiteStatus Prepare(Kind kind, TfLiteContext* context, TfLiteNode* node) {
   if (g_resolved || seen) {
     g_entry_count = 0;
     g_resolved = false;
+    // New plan: op parameters may differ even at the same node addresses.
+    for (int i = 0; i < kMaxTableChains; ++i) g_table_owner[i] = nullptr;
   }
   g_cursor = 0;
   g_active_chain = -1;

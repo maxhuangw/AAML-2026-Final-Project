@@ -1,11 +1,12 @@
 #include "tflm_ops.h"
 
+#include "add_table.h"
 #include "attention_fusion.h"
 #include "layernorm_fusion.h"
 
 void tflm_register_project_ops(ProjectOpResolver* resolver) {
     resolver->AddAdd(aaml::WrapLayerNormAdd(
-        aaml::WrapAttentionAdd(tflite::Register_ADD())));
+        aaml::WrapAttentionAdd(aaml::WrapTableAdd(tflite::Register_ADD()))));
     resolver->AddBatchMatMul();
     resolver->AddCast();
     resolver->AddDequantize();

@@ -67,5 +67,7 @@
 | 2026-12-20 | 方案 A + 70 MHz + driver mode 1（bf1325c） | 70 MHz | 約 36.5 億（5 筆合計 18,254,912,297） | 約 52,157 | 上板 5/5 PASS；FC + BMM 都走 mode 1，P×V 轉置併入打包；WNS +0.176 ns、WHS +0.007 ns；LUT 61.6%、BRAM 92/135、DSP 136/240。和 v1-basic 比時間 −17.5% |
 | 2026-12-20 | LayerNorm 合成（10 個算子 → 1 次計算） | 70 MHz | 約 28.5 億（5 筆合計 14,247,126,532） | 約 40,706 | 上板 5/5 PASS；17 個 LayerNorm 全部合成，電腦上 65 筆輸入 × 17 個 LayerNorm 逐位元相同；LayerNorm 16.96 億 → 8.87 億 cycles／筆。和 v1-basic 比時間 −35.6% |
 | 2026-12-20 | 新 ISA（453de7a）+ LayerNorm 第二輪 + softmax 合成 | 70 MHz | 約 13.3 億（5 筆合計 6,631,849,410） | 約 18,948 | 上板 5/5 PASS（連續 3 次）；softmax 的 exp 改查表，softmax 前的 MUL→ADD→ADD 併成每個 mask 值一張 256 格的表；電腦上 65 筆輸入 × 8 個 softmax 逐位元相同，softmax 單元測試 4000 組參數 0 差異；新 ISA bitstream WNS +0.115 ns、WHS +0.011 ns。第一次上板曾在第 1 筆停在 gemmlowp assert `exponent >= 0`，同一個 binary 之後重跑都通過，原因未查明。和 v1-basic 比時間 −70.0% |
+| 2026-12-21 | LayerNorm 查表（本機試驗，併入下一列） | 70 MHz | 約 7.8 億（5 筆合計 3,906,792,803） | 約 11,162 | 上板 5/5 PASS；LayerNorm 每個逐元素步驟改成 256×256 查表 |
+| 2026-12-21 | LayerNorm 查表 + residual ADD 查表 + NPU WAIT 改輪詢 | 70 MHz | 約 6.6 億（5 筆合計 3,285,900,251） | 約 9,388 | 上板 5/5 PASS（連續 2 次，cycles 幾乎相同）；17 個 ADD 改成每節點一張 256×256 表，電腦上 17 張表 × 65536 格和 TFLM `AddFunc` 逐格比對 0 差異。加入 ADD 表後，用阻塞 `WAIT(0)` 的韌體 3 次都卡在第一個 FC；改用 `WAIT(1)` 輪詢後 3 次都通過。原因可能和程式碼的位址排列有關，尚未在 RTL 確認。和 v1-basic 比時間 −85.1% |
 
 注意：用 Vivado 2025.1 build 時，它會把 `Platform/hw/srcs/sources_1/bd/` 底下的 `.bd` 和 `.xci` 自動改寫成 2025.1 格式。這些檔案屬於助教規定不能改的 block design，**不要 commit**。build 完請執行 `git checkout -- Platform/hw/srcs/sources_1/bd` 還原。

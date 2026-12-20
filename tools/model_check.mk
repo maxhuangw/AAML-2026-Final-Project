@@ -19,7 +19,7 @@ TFLM_OBJS := $(patsubst $(SRC)/%,$(OBJ)/tflm/%.o,$(TFLM_SRCS))
 
 APP_SRCS := $(SW)/app/model_io.cc $(SW)/app/software_cfu.cc \
             $(SW)/project/tflm_ops.cc $(SW)/project/layernorm_fusion.cc \
-            $(SW)/project/attention_fusion.cc $(SW)/project/npu_gemm.cc \
+            $(SW)/project/attention_fusion.cc $(SW)/project/add_table.cc $(SW)/project/npu_gemm.cc \
             $(SW)/project/npu_emulator.cc $(SW)/project/gemm_reference.cc \
             $(SW)/models/bert_stream_fe_profile.cc model_check.cc
 APP_OBJS := $(patsubst %.cc,$(OBJ)/app/%.o,$(notdir $(APP_SRCS)))

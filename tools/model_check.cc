@@ -1,4 +1,5 @@
-// Host check for the fused kernels (layernorm_fusion, attention_fusion).
+// Host check for the fused kernels (layernorm_fusion, attention_fusion,
+// add_table).
 //
 // Runs the real model on the host twice per input: once with every fused
 // path off (original TFLM kernels), once with them on. Compares, byte for
@@ -23,6 +24,7 @@
 #include <random>
 #include <vector>
 
+#include "add_table.h"
 #include "attention_fusion.h"
 #include "layernorm_fusion.h"
 #include "model_io.h"
@@ -57,6 +59,7 @@ struct Run {
 bool Invoke(tflite::MicroInterpreter* interp, bool fused, Run* run) {
   aaml::SetLayerNormFusionEnabled(fused);
   aaml::SetAttentionFusionEnabled(fused);
+  aaml::SetAddTableEnabled(fused);
   aaml::SetSoftmaxTrace(TraceSoftmax);
   g_ln.clear();
   g_sm.clear();
@@ -166,6 +169,10 @@ int main(int argc, char** argv) {
            out_ok ? "same" : "DIFF");
     failures += bad_ln + bad_sm + !out_ok + !counts_ok;
   }
+  const long bad_table = aaml::AddTableExhaustiveCheck();
+  printf("add tables: %d nodes, %ld of %d entries differ from TFLM AddFunc\n",
+         aaml::AddTableNodeCount(), bad_table, aaml::AddTableNodeCount() * 65536);
+  failures += bad_table != 0;
   printf(failures ? "FAIL (%d)\n" : "PASS\n", failures);
   return failures ? 1 : 0;
 }
