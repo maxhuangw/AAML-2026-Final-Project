@@ -301,7 +301,10 @@ struct Table {
   int kind;  // 0 none, else the FillAddQ variant, for the host check
   AddQ q;
   int32_t xterm[256];
-  int64_t thr[257];
+  // thr[w + 128] for lo_eff < w <= hi_eff: every raw gives an output in
+  // [lo_eff, hi_eff], so these thresholds all fit in int32.
+  int32_t lo_eff, hi_eff;
+  int32_t thr[257];
 };
 
 // One set per fused chain (up to kMaxTableChains; later chains use the
@@ -403,7 +406,7 @@ void BuildThresholds(F out, int32_t lo, int32_t hi, int64_t dmin, int64_t dmax,
 }
 
 // Moves *w to the output for raw across thr (see BuildThresholds).
-inline int32_t StepThr(const int64_t* thr, int32_t lo, int32_t hi, int64_t raw,
+inline int32_t StepThr(const int32_t* thr, int32_t lo, int32_t hi, int32_t raw,
                        int32_t w) {
   while (w > lo && raw < thr[w + 128]) --w;
   while (w < hi && raw >= thr[w + 1 + 128]) ++w;
@@ -434,8 +437,19 @@ __attribute__((noinline)) void FillAddQ(Table& t, int32_t key, const AddQ& q) {
     for (int x = -128; x < 128; ++x) {
       t.xterm[x + 128] = kKind == kSubKeyFirst ? AddQIn2(x, q) : AddQIn1(x, q);
     }
+    int64_t thr[257];
     BuildThresholds([&q](int32_t raw) { return AddQOut(raw, q); }, q.lo, q.hi,
-                    INT32_MIN, INT32_MAX, t.thr);
+                    INT32_MIN, INT32_MAX, thr);
+    // Outputs every raw reaches (threshold INT32_MIN) and none reaches
+    // (threshold past INT32_MAX) bound the walk instead of a threshold.
+    int32_t lo_eff = q.lo, hi_eff = q.hi;
+    while (lo_eff < q.hi && thr[lo_eff + 1 + 128] <= INT32_MIN) ++lo_eff;
+    while (hi_eff > lo_eff && thr[hi_eff + 128] > INT32_MAX) --hi_eff;
+    for (int w = lo_eff + 1; w <= hi_eff; ++w) {
+      t.thr[w + 128] = static_cast<int32_t>(thr[w + 128]);
+    }
+    t.lo_eff = lo_eff;
+    t.hi_eff = hi_eff;
     t.q = q;
     t.kind = kKind;
     t.aux_ready = true;
@@ -443,9 +457,10 @@ __attribute__((noinline)) void FillAddQ(Table& t, int32_t key, const AddQ& q) {
   const int32_t key_term =
       kKind == kSubKeyFirst ? AddQIn1(key, q) : AddQIn2(key, q);
   int8_t* row = t.v[key + 128];
-  int32_t w = AddQOut(AddQRaw<kKind>(key_term, t.xterm[0]), q);
+  const int32_t lo = t.lo_eff, hi = t.hi_eff;
+  int32_t w = lo;
   for (int i = 0; i < 256; ++i) {
-    w = StepThr(t.thr, q.lo, q.hi, AddQRaw<kKind>(key_term, t.xterm[i]), w);
+    w = StepThr(t.thr, lo, hi, AddQRaw<kKind>(key_term, t.xterm[i]), w);
     row[i] = static_cast<int8_t>(w);
   }
   t.ready[key + 128] = true;

@@ -198,11 +198,14 @@ __attribute__((noinline)) int32_t RowEntry(const ExpTable& t, int k,
   return e;
 }
 
-void SoftmaxRows(const ExpTable& t, const int8_t* in, int8_t* out, int rows,
-                 int depth) {
+// row_in(r) returns row r of the softmax input; it is called once per row,
+// before row r of out is written.
+template <typename RowIn>
+void SoftmaxRowsT(const ExpTable& t, RowIn row_in, int8_t* out, int rows,
+                  int depth) {
   const int depth4 = depth & ~3;
   for (int r = 0; r < rows; ++r) {
-    const int8_t* x = in + r * depth;
+    const int8_t* x = row_in(r);
     int8_t* y = out + r * depth;
     int m0 = -128, m1 = -128, m2 = -128, m3 = -128;
     int c = 0;
@@ -259,22 +262,40 @@ void SoftmaxRows(const ExpTable& t, const int8_t* in, int8_t* out, int rows,
   }
 }
 
-// Runs the table softmax from `in` into the node's output. Returns false
-// when this node is not a case it handles (the caller falls back).
-bool FastSoftmax(TfLiteContext* context, TfLiteNode* node, const int8_t* in) {
+void SoftmaxRows(const ExpTable& t, const int8_t* in, int8_t* out, int rows,
+                 int depth) {
+  SoftmaxRowsT(t, [in, depth](int r) { return in + r * depth; }, out, rows,
+               depth);
+}
+
+// The exp table, rows and depth for a softmax node this file handles, or
+// nullptr (the caller falls back).
+const ExpTable* SoftmaxSetup(TfLiteContext* context, TfLiteNode* node,
+                             int* rows, int* depth) {
   const TfLiteEvalTensor* input = tflite::micro::GetEvalInput(context, node, 0);
   TfLiteEvalTensor* output = tflite::micro::GetEvalOutput(context, node, 0);
   if (!IsInt8(input) || !IsInt8(output) || node->user_data == nullptr ||
       input->dims->size < 1 || !SameShape(input, output)) {
-    return false;
+    return nullptr;
   }
   const tflite::SoftmaxParams& p =
       *static_cast<const tflite::SoftmaxParams*>(node->user_data);
   const ExpTable* t = TableFor(p);
-  const int depth = input->dims->data[input->dims->size - 1];
+  *depth = input->dims->data[input->dims->size - 1];
   // 255 * 2^19 per element must not overflow the int32 sum.
-  if (t == nullptr || depth <= 0 || depth > 4096) return false;
-  const int rows = FlatSize(input) / depth;
+  if (t == nullptr || *depth <= 0 || *depth > 4096) return nullptr;
+  *rows = FlatSize(input) / *depth;
+  return t;
+}
+
+// Runs the table softmax from `in` into the node's output. Returns false
+// when this node is not a case it handles (the caller falls back).
+bool FastSoftmax(TfLiteContext* context, TfLiteNode* node, const int8_t* in) {
+  int rows, depth;
+  const ExpTable* t = SoftmaxSetup(context, node, &rows, &depth);
+  if (t == nullptr) return false;
+  const TfLiteEvalTensor* input = tflite::micro::GetEvalInput(context, node, 0);
+  TfLiteEvalTensor* output = tflite::micro::GetEvalOutput(context, node, 0);
   SoftmaxRows(*t, in != nullptr ? in : input->data.int8, output->data.int8,
               rows, depth);
   return true;
@@ -388,6 +409,29 @@ int8_t g_lut[256][256];
 bool g_lut_ready[256];
 constexpr int kMaxDepth = 4096;
 const int8_t* g_col_lut[kMaxDepth];  // RunScores: table of each mask column
+// Per-column case: the scores RunScores left for RunProb to look up.
+const int8_t* g_scores = nullptr;
+int g_scores_n = 0, g_scores_depth = 0;
+bool g_scores_pending = false;
+int8_t g_score_row[kMaxDepth];
+
+// Row r of t3: the scores row through each column's table.
+inline const int8_t* ScoreRow(int r) {
+  const int depth = g_scores_depth;
+  const int8_t* srow = g_scores + r * depth;
+  for (int col = 0; col < depth; ++col) {
+    g_score_row[col] = g_col_lut[col][srow[col]];
+  }
+  return g_score_row;
+}
+
+// t3 written out in full, for the paths that need it as a buffer.
+void MaterializeScores() {
+  for (int r = 0; r * g_scores_depth < g_scores_n; ++r) {
+    std::memcpy(g_t3 + r * g_scores_depth, ScoreRow(r), g_scores_depth);
+  }
+  g_scores_pending = false;
+}
 
 TfLiteStatus RunScores(TfLiteContext* context, const Chain& c) {
   const Entry& ec = g_entries[c.entry[kScale]];
@@ -421,15 +465,16 @@ TfLiteStatus RunScores(TfLiteContext* context, const Chain& c) {
     }
     return lut + 128;
   };
+  g_scores_pending = false;
   if (per_column) {
     // Mask repeats every `depth` elements: one table pointer per column.
     if (depth <= 0 || depth > kMaxDepth || n % depth != 0) return kTfLiteError;
     for (int col = 0; col < depth; ++col) g_col_lut[col] = lut_for(mk[col]);
-    for (int i = 0; i < n; i += depth) {
-      const int8_t* srow = s + i;
-      int8_t* out = g_t3 + i;
-      for (int col = 0; col < depth; ++col) out[col] = g_col_lut[col][srow[col]];
-    }
+    // The lookups themselves run row by row inside the softmax (RunProb).
+    g_scores = s;
+    g_scores_n = n;
+    g_scores_depth = depth;
+    g_scores_pending = true;
   } else {
     for (int i = 0; i < n; ++i) g_t3[i] = lut_for(mk[i])[s[i]];
   }
@@ -475,6 +520,25 @@ TfLiteStatus Invoke(Kind kind, TfLiteContext* context, TfLiteNode* node) {
     case kProb: {
       g_active_chain = -1;
       g_stage = -1;
+      if (g_scores_pending) {
+        // Look up each row as the softmax reads it, when writing the output
+        // cannot reach scores rows not yet read: no overlap, or the output
+        // starts at or before the scores (row r is read before it is written).
+        int rows = 0, depth = 0;
+        const ExpTable* t = SoftmaxSetup(context, node, &rows, &depth);
+        int8_t* out = tflite::micro::GetEvalOutput(context, node, 0)->data.int8;
+        const int n = g_scores_n;
+        const bool safe = out + n <= g_scores || g_scores + n <= out ||
+                          out <= g_scores;
+        if (t != nullptr && safe && depth == g_scores_depth &&
+            rows * depth == n) {
+          g_scores_pending = false;
+          SoftmaxRowsT(*t, [](int r) { return ScoreRow(r); }, out, rows, depth);
+          TraceSoftmax(context, node);
+          return kTfLiteOk;
+        }
+        MaterializeScores();
+      }
       const TfLiteStatus status = SoftmaxOriginalOrFast(context, node, g_t3);
       if (status == kTfLiteOk) TraceSoftmax(context, node);
       return status;
