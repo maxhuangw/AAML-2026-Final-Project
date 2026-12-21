@@ -174,46 +174,88 @@ const ExpTable* TableFor(const tflite::SoftmaxParams& p) {
   return &t;
 }
 
-// Output byte per d for the current row; filled on first use in that row.
-int8_t g_row_out[256];
-uint32_t g_row_stamp[256];
-uint32_t g_row_id = 0;
+// Output byte per table index for the current row, filled on first use in
+// that row: (row tag << 8) | byte. One load checks the tag and holds the
+// byte; tags start at 1, so the zeroed array starts empty.
+int32_t g_row_ent[256];
+int32_t g_row_tag = 0;
+
+__attribute__((noinline)) int32_t RowEntry(const ExpTable& t, int k,
+                                           int32_t shifted_scale_raw,
+                                           int out_shift, int32_t tag) {
+  int8_t v = -128;
+  if (t.used[k]) {
+    const int32_t unsat = gemmlowp::RoundingDivideByPOT(
+        (FixedPoint0::FromRaw(shifted_scale_raw) *
+         FixedPoint0::FromRaw(t.exp0[k]))
+            .raw(),
+        out_shift);
+    v = static_cast<int8_t>(
+        std::max<int32_t>(std::min<int32_t>(unsat - 128, 127), -128));
+  }
+  const int32_t e = (tag << 8) | static_cast<uint8_t>(v);
+  g_row_ent[k] = e;
+  return e;
+}
 
 void SoftmaxRows(const ExpTable& t, const int8_t* in, int8_t* out, int rows,
                  int depth) {
+  const int depth4 = depth & ~3;
   for (int r = 0; r < rows; ++r) {
     const int8_t* x = in + r * depth;
     int8_t* y = out + r * depth;
-    int max_in_row = -128;
-    for (int c = 0; c < depth; ++c) max_in_row = std::max<int>(max_in_row, x[c]);
+    int m0 = -128, m1 = -128, m2 = -128, m3 = -128;
+    int c = 0;
+    for (; c < depth4; c += 4) {
+      m0 = std::max<int>(m0, x[c]);
+      m1 = std::max<int>(m1, x[c + 1]);
+      m2 = std::max<int>(m2, x[c + 2]);
+      m3 = std::max<int>(m3, x[c + 3]);
+    }
+    for (; c < depth; ++c) m0 = std::max<int>(m0, x[c]);
+    const int max_in_row = std::max(std::max(m0, m1), std::max(m2, m3));
     const int base = 255 - max_in_row;  // table index = x + base
 
-    int32_t sum = 0;  // FixedPointAccum raw; the reference adds without
-                      // saturation
-    for (int c = 0; c < depth; ++c) sum += t.accum[x[c] + base];
+    // FixedPointAccum raw; the reference adds without saturation (the
+    // int32 adds wrap the same way in any order).
+    const int32_t* acc = t.accum + base;
+    int32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+    for (c = 0; c < depth4; c += 4) {
+      s0 += acc[x[c]];
+      s1 += acc[x[c + 1]];
+      s2 += acc[x[c + 2]];
+      s3 += acc[x[c + 3]];
+    }
+    for (; c < depth; ++c) s0 += acc[x[c]];
+    const int32_t sum = static_cast<int32_t>(
+        static_cast<uint32_t>(s0) + static_cast<uint32_t>(s1) +
+        static_cast<uint32_t>(s2) + static_cast<uint32_t>(s3));
 
     int num_bits_over_unit;
-    const FixedPoint0 shifted_scale = FixedPoint0::FromRaw(tflite::GetReciprocal(
-        sum, kAccumulationIntegerBits, &num_bits_over_unit));
+    const int32_t shifted_scale = tflite::GetReciprocal(
+        sum, kAccumulationIntegerBits, &num_bits_over_unit);
     const int out_shift = num_bits_over_unit + 31 - 8;
 
-    const uint32_t id = ++g_row_id;
-    for (int c = 0; c < depth; ++c) {
-      const int k = x[c] + base;
-      if (g_row_stamp[k] != id) {
-        int8_t v = -128;
-        if (t.used[k]) {
-          const int32_t unsat = gemmlowp::RoundingDivideByPOT(
-              (shifted_scale * FixedPoint0::FromRaw(t.exp0[k])).raw(),
-              out_shift);
-          v = static_cast<int8_t>(
-              std::max<int32_t>(std::min<int32_t>(unsat - 128, 127), -128));
-        }
-        g_row_out[k] = v;
-        g_row_stamp[k] = id;
-      }
-      y[c] = g_row_out[k];
+    if (++g_row_tag >= (1 << 23)) {
+      std::memset(g_row_ent, 0, sizeof(g_row_ent));
+      g_row_tag = 1;
     }
+    const int32_t tag = g_row_tag;
+    const int32_t* ent = g_row_ent + base;
+    auto one = [&](int k) __attribute__((always_inline)) {
+      int32_t e = ent[x[k]];
+      if (__builtin_expect((e >> 8) != tag, 0)) {
+        e = RowEntry(t, x[k] + base, shifted_scale, out_shift, tag);
+      }
+      y[k] = static_cast<int8_t>(e);
+    };
+    for (c = 0; c < depth4; c += 4) {
+      one(c);
+      one(c + 1);
+      one(c + 2);
+      one(c + 3);
+    }
+    for (; c < depth; ++c) one(c);
   }
 }
 

@@ -147,16 +147,18 @@ inline int32_t Step(const Slot& s, int64_t sum, int32_t* v) {
   return w;
 }
 
+__attribute__((noinline)) void FillRow(Slot& s, int i) {
+  const int64_t a = s.s1[i];
+  int32_t v = s.lo;
+  for (int j = 0; j < 256; ++j) {
+    s.t[i][j] = static_cast<int8_t>(Step(s, a + s.s2[j], &v));
+  }
+  s.ready[i] = true;
+}
+
 const int8_t* Row(Slot& s, int8_t x) {
   const int i = x + 128;
-  if (!s.ready[i]) {
-    const int64_t a = s.s1[i];
-    int32_t v = s.lo;
-    for (int j = 0; j < 256; ++j) {
-      s.t[i][j] = static_cast<int8_t>(Step(s, a + s.s2[j], &v));
-    }
-    s.ready[i] = true;
-  }
+  if (!s.ready[i]) FillRow(s, i);
   return s.t[i];
 }
 
@@ -203,7 +205,22 @@ TfLiteStatus Invoke(TfLiteContext* context, TfLiteNode* node) {
   const int8_t* y = tflite::micro::GetTensorData<int8_t>(in2);
   int8_t* o = tflite::micro::GetTensorData<int8_t>(out);
   if (n1 == n && n2 == n) {
-    for (int i = 0; i < n; ++i) o[i] = Row(*s, x[i])[y[i] + 128];
+    // t and ready indexed from -128 so each element is one address add.
+    const int8_t* t = &s->t[128][128];
+    const bool* ready = &s->ready[128];
+    auto one = [&](int k) __attribute__((always_inline)) {
+      const int xi = x[k];
+      if (__builtin_expect(!ready[xi], 0)) FillRow(*s, xi + 128);
+      o[k] = t[xi * 256 + y[k]];
+    };
+    int8_t* const end4 = o + (n & ~3);
+    for (; o != end4; o += 4, x += 4, y += 4) {
+      one(0);
+      one(1);
+      one(2);
+      one(3);
+    }
+    for (int k = 0; k < (n & 3); ++k) one(k);
     return kTfLiteOk;
   }
   int j1 = 0, j2 = 0;
