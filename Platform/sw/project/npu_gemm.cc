@@ -185,7 +185,41 @@ bool RunTile(const int8_t* a, const int8_t* b, int m, int n, int k, int lda,
   return status == NPU_OK;
 }
 
+// Whether mode 1 accepts these requantization parameters.
+bool CanRequant(int32_t multiplier, int shift, int32_t output_offset,
+                int32_t act_min, int32_t act_max) {
+  return multiplier >= 0 && shift >= -31 && shift <= 30 &&
+         output_offset >= -128 && output_offset <= 127 && act_min >= -128 &&
+         act_max <= 127 && act_min <= act_max;
+}
+
 }  // namespace
+
+bool NpuMulTableInt8(int32_t row_offset, int32_t col_offset,
+                     int32_t multiplier, int shift, int32_t output_offset,
+                     int32_t act_min, int32_t act_max,
+                     int8_t table[256][256]) {
+#if TFLITE_SINGLE_ROUNDING
+  return false;
+#endif
+  if (!CanRequant(multiplier, shift, output_offset, act_min, act_max)) {
+    return false;
+  }
+  // Every int8 value as a K = 1 row, padded to the 4-byte stride.
+  alignas(kCacheLine) static int8_t ramp[256][4];
+  for (int i = 0; i < 256; ++i) ramp[i][0] = static_cast<int8_t>(i - 128);
+  quant_table[0] = {0, multiplier, shift};
+  const uint32_t quant_word =
+      NPU_QUANT_WORD(output_offset, 0, act_min, act_max);
+  constexpr int kRows = static_cast<int>(NPU_MAX_M);
+  for (int row = 0; row < 256; row += kRows) {
+    if (!RunTile(ramp[row], ramp[0], kRows, 256, 1, 4, 4, row_offset,
+                 col_offset, table[row], 256, quant_table, quant_word)) {
+      return false;
+    }
+  }
+  return true;
+}
 
 bool NpuGemmInt8(const int8_t* a, const int8_t* b, const int32_t* bias,
                  int m, int n, int k,
@@ -200,11 +234,9 @@ bool NpuGemmInt8(const int8_t* a, const int8_t* b, const int32_t* bias,
 #endif
   const bool use_requant =
       requantize_on_npu && n <= static_cast<int>(NPU_MAX_N) &&
-      params.output_multiplier >= 0 && params.output_shift >= -31 &&
-      params.output_shift <= 30 && params.output_offset >= -128 &&
-      params.output_offset <= 127 && params.quantized_activation_min >= -128 &&
-      params.quantized_activation_max <= 127 &&
-      params.quantized_activation_min <= params.quantized_activation_max;
+      CanRequant(params.output_multiplier, params.output_shift,
+                 params.output_offset, params.quantized_activation_min,
+                 params.quantized_activation_max);
   uint32_t quant_word = 0;
   if (use_requant) {
     const int entries = bias ? n : 1;

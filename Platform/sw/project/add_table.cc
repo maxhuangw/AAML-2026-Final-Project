@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include "requant_thresholds.h"
 #include "tensorflow/lite/kernels/internal/common.h"
 #include "tensorflow/lite/kernels/internal/reference/integer_ops/add.h"
 #include "tensorflow/lite/kernels/internal/types.h"
@@ -87,27 +88,11 @@ constexpr int kMaxSlots = 48;
 Slot g_slots[kMaxSlots];
 int g_used;
 
-// The output moves from its previous value to the one whose thresholds enclose
-// the sum: right for any order of s2, and fast because s2 rises steadily.
 __attribute__((noinline)) void FillRow(Slot* s, int i) {
   const int32_t a = s->s1[i];
-  const int32_t* next = &s->thr[s->lo + 1 + 128];  // threshold of v + 1
-  int32_t v = s->lo, below = next[-1], above = next[0];
-  int8_t* t = s->t[i];
-  for (const int32_t *p = s->s2, *end = p + 256; p != end; ++p) {
-    const int32_t sum = a + *p;
-    while (sum >= above) {
-      ++v;
-      below = above;
-      above = *++next;
-    }
-    while (__builtin_expect(sum < below, 0)) {
-      --v;
-      above = below;
-      below = *(--next - 1);
-    }
-    *t++ = static_cast<int8_t>(v);
-  }
+  const int32_t* s2 = s->s2;
+  FillByThresholds<false>(
+      s->thr, s->lo, [a, s2](int j) { return a + s2[j]; }, s->t[i]);
 }
 
 void Build(Slot* s, const tflite::OpDataAdd& d) {
@@ -132,17 +117,12 @@ void Build(Slot* s, const tflite::OpDataAdd& d) {
   }
   // Only sums in [min_sum, max_sum] ever occur.
   const int64_t min_sum = min1 + min2, max_sum = max1 + max2;
+  int64_t thr[257];
+  BuildThresholds([&p](int32_t raw) { return Out(raw, p); }, s->lo, s->hi,
+                  min_sum, max_sum, thr);
   for (int v = s->lo + 1; v <= s->hi; ++v) {
-    int64_t a = min_sum, b = max_sum + 1;  // answer in [a, b]
-    while (a < b) {
-      const int64_t m = a + (b - a) / 2;
-      if (Out(static_cast<int32_t>(m), p) >= v) {
-        b = m;
-      } else {
-        a = m + 1;
-      }
-    }
-    s->thr[v + 128] = static_cast<int32_t>(std::min<int64_t>(a, INT32_MAX));
+    s->thr[v + 128] =
+        static_cast<int32_t>(std::min<int64_t>(thr[v + 128], INT32_MAX));
   }
   s->thr[s->lo + 128] = INT32_MIN;
   s->thr[s->hi + 1 + 128] = INT32_MAX;

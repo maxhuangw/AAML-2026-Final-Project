@@ -5,6 +5,8 @@
 #include <cstring>
 #include <limits>
 
+#include "npu_gemm.h"
+#include "requant_thresholds.h"
 #include "tensorflow/lite/c/builtin_op_data.h"
 #include "tensorflow/lite/kernels/internal/common.h"
 #include "tensorflow/lite/kernels/internal/cppmath.h"
@@ -306,18 +308,22 @@ struct Table {
   // for every x, and thr[w + 128], the smallest pre-requant sum whose output
   // is >= w (lo < w <= hi). Both depend only on the node's parameters.
   bool aux_ready;
-  int kind;  // 0 none, else the FillAddQ variant, for the host check
+  bool walkable;  // the sums stay in the range FillByThresholds allows
+  int kind;       // 0 none, else an OpKind, for the host check
   AddQ q;
+  MulQ mul;       // MUL tables filled by the NPU
   int32_t xterm[256];
   // thr[w + 128] for lo_eff < w <= hi_eff: every raw gives an output in
-  // [lo_eff, hi_eff], so these thresholds all fit in int32.
-  int32_t lo_eff, hi_eff;
+  // [lo_eff, hi_eff], so these thresholds all fit in int32. The entries on
+  // either side hold the sentinels of FillByThresholds.
+  int32_t lo_eff;
   int32_t thr[257];
 };
 
 // One set per fused chain (up to kMaxTableChains; later chains use the
 // direct path).
 struct ChainTables {
+  bool mul_tried;  // s, b and a were offered to the NPU (FillMulTables)
   Table sd;  // SquaredDifference(x, mean):   key mean,  x
   Table s;   // MUL(rs, gamma):               key rs,    x gamma
   Table b;   // MUL(m, s):                    key m,     x s
@@ -336,6 +342,7 @@ const TfLiteNode* g_table_owner[kMaxTableChains];
 void ClaimTables(int chain, const TfLiteNode* owner) {
   if (chain >= kMaxTableChains || g_table_owner[chain] == owner) return;
   ChainTables& t = g_tables[chain];
+  t.mul_tried = false;
   for (Table* table : {&t.sd, &t.s, &t.b, &t.c, &t.a, &t.y}) {
     std::memset(table->ready, 0, sizeof(table->ready));
     table->aux_ready = false;
@@ -376,56 +383,12 @@ inline int32_t AddQIn2(int32_t y, const AddQ& q) {
       (q.in2 + y) * (1 << q.left), q.m2, q.s2);
 }
 
-// thr[w + 128] = smallest raw in [dmin, dmax] with out(raw) >= w, or
-// dmax + 1 if none, for lo < w <= hi; out must be non-decreasing on
-// [dmin, dmax]. Consecutive thresholds are nearly evenly spaced, so each is
-// first guessed from the previous gap and moved a few steps until it is the
-// smallest raw reaching w; after 8 steps it falls back to binary search.
-template <typename F>
-void BuildThresholds(F out, int32_t lo, int32_t hi, int64_t dmin, int64_t dmax,
-                     int64_t* thr) {
-  int64_t prev = dmin, gap = -1;
-  for (int32_t w = lo + 1; w <= hi; ++w) {
-    // ge(r): r reaches w; dmax + 1 counts as reaching (the "none" result).
-    const auto ge = [&](int64_t r) {
-      return r > dmax || out(static_cast<int32_t>(r)) >= w;
-    };
-    int64_t p = prev;
-    bool found = false;
-    if (gap >= 0) {
-      p = std::min(prev + gap, dmax + 1);
-      int steps = 0;
-      while (steps < 8 && p > prev && ge(p - 1)) { --p; ++steps; }
-      while (steps < 8 && !ge(p)) { ++p; ++steps; }
-      found = ge(p) && (p == prev || !ge(p - 1));
-    }
-    if (!found) {
-      int64_t a = prev, b = dmax + 1;  // ge(b) holds
-      while (a < b) {
-        const int64_t mid = a + (b - a) / 2;
-        if (ge(mid)) b = mid; else a = mid + 1;
-      }
-      p = a;
-    }
-    thr[w + 128] = p;
-    if (w > lo + 1) gap = p - prev;
-    prev = p;
-  }
-}
-
-// Moves *w to the output for raw across thr (see BuildThresholds).
-inline int32_t StepThr(const int32_t* thr, int32_t lo, int32_t hi, int32_t raw,
-                       int32_t w) {
-  while (w > lo && raw < thr[w + 128]) --w;
-  while (w < hi && raw >= thr[w + 1 + 128]) ++w;
-  return w;
-}
-
-// Variants of the ADD-like ops a table can hold.
-enum AddQKind {
+// What a table holds; the first three are the FillAddQ variants.
+enum OpKind {
   kSubKeyFirst = 1,  // AddSubS<-1>(key, x)
   kAddKeySecond,     // AddSubS<+1>(x, key)
   kSqDiffKeySecond,  // SquaredDifferenceS(x, key)
+  kMulNpu,           // MulS(key, x), with the offsets in that order
 };
 
 template <int kKind>
@@ -436,15 +399,24 @@ inline int32_t AddQRaw(int32_t key_term, int32_t x_term) {
   return d * d;
 }
 
-// Same bytes as Fill with the direct function: AddQOut is non-decreasing in
-// the sum (positive output multiplier), so each output is found by moving
-// from the previous one across precomputed thresholds.
+// Same bytes as Fill with the direct function, for a positive output
+// multiplier (AddQOut is then non-decreasing in the sum); see
+// requant_thresholds.h. Returns false if the row must be filled directly.
 template <int kKind>
-__attribute__((noinline)) void FillAddQ(Table& t, int32_t key, const AddQ& q) {
+__attribute__((noinline)) bool FillAddQ(Table& t, int32_t key, const AddQ& q) {
+  const auto key_in = [&q](int32_t k) {
+    return kKind == kSubKeyFirst ? AddQIn1(k, q) : AddQIn2(k, q);
+  };
   if (!t.aux_ready) {
     for (int x = -128; x < 128; ++x) {
       t.xterm[x + 128] = kKind == kSubKeyFirst ? AddQIn2(x, q) : AddQIn1(x, q);
     }
+    // Both terms are monotonic, so their largest magnitudes are at the ends.
+    int64_t most = 0;
+    for (int64_t v : {t.xterm[0], t.xterm[255], key_in(-128), key_in(127)}) {
+      most = std::max(most, v < 0 ? -v : v);
+    }
+    t.walkable = most < (kKind == kSqDiffKeySecond ? 23000 : 1 << 30);
     int64_t thr[257];
     BuildThresholds([&q](int32_t raw) { return AddQOut(raw, q); }, q.lo, q.hi,
                     INT32_MIN, INT32_MAX, thr);
@@ -456,28 +428,43 @@ __attribute__((noinline)) void FillAddQ(Table& t, int32_t key, const AddQ& q) {
     for (int w = lo_eff + 1; w <= hi_eff; ++w) {
       t.thr[w + 128] = static_cast<int32_t>(thr[w + 128]);
     }
+    t.thr[lo_eff + 128] = INT32_MIN;
+    t.thr[hi_eff + 1 + 128] = INT32_MAX;
     t.lo_eff = lo_eff;
-    t.hi_eff = hi_eff;
     t.q = q;
     t.kind = kKind;
     t.aux_ready = true;
   }
-  const int32_t key_term =
-      kKind == kSubKeyFirst ? AddQIn1(key, q) : AddQIn2(key, q);
-  int8_t* row = t.v[key + 128];
-  const int32_t lo = t.lo_eff, hi = t.hi_eff;
-  int32_t w = lo;
-  for (int i = 0; i < 256; ++i) {
-    w = StepThr(t.thr, lo, hi, AddQRaw<kKind>(key_term, t.xterm[i]), w);
-    row[i] = static_cast<int8_t>(w);
-  }
+  if (!t.walkable) return false;
+  const int32_t key_term = key_in(key);
+  const int32_t* xterm = t.xterm;
+  FillByThresholds<kKind == kSubKeyFirst>(
+      t.thr, t.lo_eff,
+      [key_term, xterm](int i) { return AddQRaw<kKind>(key_term, xterm[i]); },
+      t.v[key + 128]);
   t.ready[key + 128] = true;
+  return true;
 }
 
-// FillAddQ only for a positive output multiplier; otherwise the direct fill.
+// FillAddQ where it applies, else the direct fill.
 template <int kKind, typename F>
 inline void FillRowAddQ(Table& t, int32_t key, const AddQ& q, F f) {
-  if (q.mo > 0) FillAddQ<kKind>(t, key, q); else Fill(t, key, f);
+  if (q.mo <= 0 || !FillAddQ<kKind>(t, key, q)) Fill(t, key, f);
+}
+
+// Whole MUL table on the NPU: a MUL is a K = 1 matrix product with the same
+// requantization. key_offset and x_offset are the two inputs' offsets. If the
+// NPU cannot take it, rows are filled by the CPU on first use as before.
+void FillMulTable(Table& t, int32_t key_offset, int32_t x_offset,
+                  const MulQ& q) {
+  if (NpuMulTableInt8(key_offset, x_offset, q.mult, q.shift, q.out, q.lo, q.hi,
+                      t.v)) {
+    std::memset(t.ready, true, sizeof(t.ready));
+    t.mul = q;
+    t.mul.in1 = key_offset;
+    t.mul.in2 = x_offset;
+    t.kind = kMulNpu;
+  }
 }
 
 // ---- Chain detection. ----
@@ -815,6 +802,12 @@ TfLiteStatus RunOutput(TfLiteContext* context, const Chain& c, int chain,
   const auto c_fn = [q_c](int32_t k, int32_t v) { return AddSubS<-1>(k, v, q_c); };
   const auto a_fn = [q_a](int32_t k, int32_t v) { return MulS(v, k, q_a); };
   const auto y_fn = [q_y](int32_t k, int32_t v) { return AddSubS<+1>(v, k, q_y); };
+  if (!t.mul_tried) {
+    t.mul_tried = true;
+    FillMulTable(t.s, q_s.in1, q_s.in2, q_s);
+    FillMulTable(t.b, q_b.in1, q_b.in2, q_b);
+    FillMulTable(t.a, q_a.in2, q_a.in1, q_a);  // key is MUL's second input
+  }
   // beta is a per-chain constant: make its rows of c ready up front.
   for (int j = 0; j < depth; ++j) {
     if (!t.c.ready[beta[j] + 128]) {
@@ -1016,7 +1009,7 @@ long LayerNormTableCheck(long* entries) {
   long bad = 0, n = 0;
   for (int c = 0; c < kMaxTableChains; ++c) {
     ChainTables& ct = g_tables[c];
-    for (Table* t : {&ct.sd, &ct.c, &ct.y}) {
+    for (Table* t : {&ct.sd, &ct.s, &ct.b, &ct.c, &ct.a, &ct.y}) {
       if (t->kind == 0) continue;
       for (int k = -128; k < 128; ++k) {
         if (!t->ready[k + 128]) continue;
@@ -1024,6 +1017,7 @@ long LayerNormTableCheck(long* entries) {
           int8_t want;
           if (t->kind == kSubKeyFirst) want = AddSubS<-1>(k, x, t->q);
           else if (t->kind == kAddKeySecond) want = AddSubS<+1>(x, k, t->q);
+          else if (t->kind == kMulNpu) want = MulS(k, x, t->mul);
           else want = SquaredDifferenceS(x, k, t->q);
           bad += t->v[k + 128][x + 128] != want;
           ++n;

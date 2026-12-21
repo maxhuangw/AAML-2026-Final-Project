@@ -21,6 +21,13 @@ bool NpuGemmInt8(const int8_t* a, const int8_t* b, const int32_t* bias,
                  bool requantize_on_npu = true,
                  GemmRhsLayout rhs_layout = GemmRhsLayout::kRowsOfK);
 
+// table[i][j] = clamp(requant((i - 128 + row_offset) * (j - 128 + col_offset))
+// + output_offset, act_min, act_max): the int8 MUL of every pair of bytes.
+// The table must be 4-byte aligned. A false result leaves it undefined.
+bool NpuMulTableInt8(int32_t row_offset, int32_t col_offset,
+                     int32_t multiplier, int shift, int32_t output_offset,
+                     int32_t act_min, int32_t act_max, int8_t table[256][256]);
+
 }  // namespace aaml
 
 #endif  // AAML_NPU_GEMM_H_

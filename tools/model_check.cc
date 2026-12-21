@@ -177,7 +177,7 @@ int main(int argc, char** argv) {
   failures += bad_table != 0;
   long ln_entries = 0;
   const long bad_ln_table = aaml::LayerNormTableCheck(&ln_entries);
-  printf("layernorm add/sub tables: %ld of %ld filled entries differ from TFLM\n",
+  printf("layernorm tables: %ld of %ld filled entries differ from TFLM\n",
          bad_ln_table, ln_entries);
   failures += bad_ln_table != 0 || ln_entries == 0;
   printf(failures ? "FAIL (%d)\n" : "PASS\n", failures);

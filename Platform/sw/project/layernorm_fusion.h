@@ -37,8 +37,9 @@ TfLiteRegistration WrapLayerNormSub(const TfLiteRegistration& original);
 // still matched and the original ops run; the trace callback then sees each
 // chain's output either way, so a test can compare the two paths.
 void SetLayerNormFusionEnabled(bool enabled);
-// Host check: filled ADD/SUB/SquaredDifference table entries that differ
-// from the direct TFLM formula (and, in *entries, how many were compared).
+// Host check: filled table entries that differ from the direct TFLM formula
+// (and, in *entries, how many were compared). MUL rows the CPU filled, which
+// use that formula, are not counted.
 long LayerNormTableCheck(long* entries);
 int LayerNormFusedChainCount();
 typedef void (*LayerNormTraceFn)(int chain, const int8_t* y, int size);
