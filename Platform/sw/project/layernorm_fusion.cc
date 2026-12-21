@@ -1,6 +1,7 @@
 #include "layernorm_fusion.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -38,7 +39,7 @@ enum Role {
   kSqDiff,      // skipped
   kMeanD,       // skipped
   kAddEps,      // writes the staged v2 into its own output
-  kRsqrtV2,     // runs unchanged
+  kRsqrtV2,     // through a 256-entry table
   kMulGamma,    // computes y into g_y, unless deferred to kAddOut
   kMulX,        // skipped
   kMulM,        // skipped
@@ -51,6 +52,17 @@ enum Role {
 struct SquaredDifferenceOpData {
   bool requires_broadcast;
   ArithmeticParams arithmetic_params;
+};
+
+// Mirrors the private OpDataAbsRsqrt of elementwise.cc.
+struct RsqrtOpData {
+  int32_t multiplier;
+  int shift;
+  int input_offset;
+  int output_offset;
+  bool needs_rescale;
+  TfLiteQuantizationType input_quantization_type;
+  TfLiteType input_type;
 };
 
 constexpr int kMaxEntries = 512;
@@ -226,6 +238,77 @@ inline int8_t MeanOfRow(const tflite::OpDataReduce* d, int32_t sum,
   return static_cast<int8_t>(result);
 }
 
+// elementwise.cc, RsqrtEvalQuantized<int8_t>, for i >= input_offset.
+int8_t Rsqrt(const RsqrtOpData& d, int32_t i) {
+  const int32_t value = i - d.input_offset;
+  constexpr int kShift = 20;
+  if (value == 0) return 127;
+  int32_t inv_sqrt_multiplier;
+  int inv_sqrt_shift;
+  tflite::GetInvSqrtQuantizedMultiplierExp(
+      value, tflite::kReverseShift, &inv_sqrt_multiplier, &inv_sqrt_shift);
+  const int32_t data = tflite::MultiplyByQuantizedMultiplier(
+      static_cast<int32_t>(1), inv_sqrt_multiplier, inv_sqrt_shift + kShift);
+  const int32_t output = tflite::MultiplyByQuantizedMultiplier(
+                             data, d.multiplier, d.shift - kShift) +
+                         d.output_offset;
+  return static_cast<int8_t>(std::min<int32_t>(std::max<int32_t>(output, -128), 127));
+}
+
+// MeanOfRow in fixed point. Software float takes hundreds of instructions,
+// so the float formula runs only when the value before rounding is within
+// `margin` of a rounding boundary; elsewhere both round alike.
+//
+// Let v = sum / count * scale + bias, before rounding. The float path rounds
+// after the divide, the multiply and the add, so it is off by at most
+// (2 |bias| + 3 |v|) * 2^-24. For |v| <= 512 that is under half the margin's
+// first term below; for larger |v| both results clamp to the same end. The
+// fixed-point constants add at most (|sum| + 1) * 2^-29, under 2^-11 for
+// |sum| <= 2^17, which the second term covers.
+constexpr int kMeanBits = 28;  // fraction bits
+constexpr int64_t kMeanOne = static_cast<int64_t>(1) << kMeanBits;
+struct FastMean {
+  tflite::OpDataReduce d;
+  int count;
+  int64_t bias;     // includes the 0.5 of the rounding
+  int32_t slope;    // 0: always use the float formula
+  uint32_t margin;
+};
+
+FastMean MakeFastMean(const tflite::OpDataReduce* d, int count) {
+  FastMean f;
+  f.d = *d;
+  f.count = count;
+  f.bias = 0;
+  f.slope = 0;
+  f.margin = 0;
+  const float scale = d->input_scale / d->output_scale;
+  const float bias = -d->input_zp * scale;
+  const double one = static_cast<double>(kMeanOne);
+  const double slope = static_cast<double>(scale) / count * one;
+  const double margin =
+      (std::abs(static_cast<double>(bias)) + 1024) * 4 / 16777216.0 +
+      1 / 1024.0;
+  if (slope >= 1 && slope < 2147483647.0 && margin < 0.125 && count <= 1024) {
+    f.slope = static_cast<int32_t>(slope + 0.5);
+    f.bias = static_cast<int64_t>(static_cast<double>(bias) * one) +
+             kMeanOne / 2;
+    f.margin = static_cast<uint32_t>(margin * one);
+  }
+  return f;
+}
+
+inline int8_t MeanOfRow(const FastMean& f, int32_t sum) {
+  const int64_t t = static_cast<int64_t>(sum) * f.slope + f.bias;
+  const uint32_t fraction = static_cast<uint32_t>(t) & (kMeanOne - 1);
+  if (__builtin_expect(f.slope == 0 || fraction < f.margin ||
+                           fraction > kMeanOne - f.margin, 0)) {
+    return MeanOfRow(&f.d, sum, f.count);
+  }
+  const int32_t v = static_cast<int32_t>(t >> kMeanBits) + f.d.output_zp;
+  return static_cast<int8_t>(std::min<int32_t>(std::max<int32_t>(v, -128), 127));
+}
+
 // ---- Hot-loop forms of the same formulas. ----
 // The struct-by-reference helpers above force a reload of every parameter
 // after each int8 store (char stores may alias anything). These take the
@@ -323,7 +406,11 @@ struct Table {
 // One set per fused chain (up to kMaxTableChains; later chains use the
 // direct path).
 struct ChainTables {
-  bool mul_tried;  // s, b and a were offered to the NPU (FillMulTables)
+  bool mul_tried;  // s, b and a were offered to the NPU (FillMulTable)
+  bool means_ready;
+  FastMean mean_x, mean_d;
+  bool rs_ready[256];
+  int8_t rs[256];  // RSQRT by v2 + 128
   Table sd;  // SquaredDifference(x, mean):   key mean,  x
   Table s;   // MUL(rs, gamma):               key rs,    x gamma
   Table b;   // MUL(m, s):                    key m,     x s
@@ -343,6 +430,8 @@ void ClaimTables(int chain, const TfLiteNode* owner) {
   if (chain >= kMaxTableChains || g_table_owner[chain] == owner) return;
   ChainTables& t = g_tables[chain];
   t.mul_tried = false;
+  t.means_ready = false;
+  std::memset(t.rs_ready, 0, sizeof(t.rs_ready));
   for (Table* table : {&t.sd, &t.s, &t.b, &t.c, &t.a, &t.y}) {
     std::memset(table->ready, 0, sizeof(table->ready));
     table->aux_ready = false;
@@ -691,6 +780,20 @@ TfLiteStatus RunStats(TfLiteContext* context, const Chain& c, int chain) {
   const AddQ sdq = MakeAddQ(sd);
   const int depth = c.depth;
   Table* sd_table = chain < kMaxTableChains ? &g_tables[chain].sd : nullptr;
+  FastMean fast_x, fast_d;
+  if (chain < kMaxTableChains) {
+    ChainTables& t = g_tables[chain];
+    if (!t.means_ready) {
+      t.mean_x = MakeFastMean(mean_x, depth);
+      t.mean_d = MakeFastMean(mean_d, depth);
+      t.means_ready = true;
+    }
+    fast_x = t.mean_x;
+    fast_d = t.mean_d;
+  } else {
+    fast_x = MakeFastMean(mean_x, depth);
+    fast_d = MakeFastMean(mean_d, depth);
+  }
   const auto sd_fn = [sdq](int32_t mean, int32_t v) {
     return SquaredDifferenceS(v, mean, sdq);
   };
@@ -709,7 +812,7 @@ TfLiteStatus RunStats(TfLiteContext* context, const Chain& c, int chain) {
       for (; j < depth; ++j) s0 += row[j];
       sum = s0 + s1 + s2 + s3;
     }
-    const int8_t mean = MeanOfRow(mean_x, sum, depth);
+    const int8_t mean = MeanOfRow(fast_x, sum);
     m[r] = mean;
     int32_t sum_sq = 0;
     if (sd_table != nullptr) {
@@ -730,10 +833,31 @@ TfLiteStatus RunStats(TfLiteContext* context, const Chain& c, int chain) {
     } else {
       for (int j = 0; j < depth; ++j) sum_sq += SquaredDifferenceS(row[j], mean, sdq);
     }
-    const int8_t var = MeanOfRow(mean_d, sum_sq, depth);
+    const int8_t var = MeanOfRow(fast_d, sum_sq);
     g_v2[r] = Add(var, eps, add_eps);
   }
   return kTfLiteOk;
+}
+
+// RSQRT of v2. False when the original kernel must run: no table set, or a
+// value below the zero point, which it reports as an error.
+bool RunRsqrt(TfLiteContext* context, const Chain& c, int chain) {
+  if (chain >= kMaxTableChains) return false;
+  const Entry& e = g_entries[c.entry[kRsqrtV2]];
+  const auto& d = *static_cast<const RsqrtOpData*>(e.node->user_data);
+  const int8_t* v2 = Eval(context, e.in0)->data.int8;
+  int8_t* rs = Eval(context, e.out)->data.int8;
+  ChainTables& t = g_tables[chain];
+  for (int r = 0; r < c.rows; ++r) {
+    const int v = v2[r];
+    if (!t.rs_ready[v + 128]) {
+      if (v < d.input_offset) return false;
+      t.rs[v + 128] = Rsqrt(d, v);
+      t.rs_ready[v + 128] = true;
+    }
+    rs[r] = t.rs[v + 128];
+  }
+  return true;
 }
 
 // Whether the output can be computed at kAddOut, straight into its tensor.
@@ -910,6 +1034,7 @@ TfLiteStatus Invoke(Kind kind, TfLiteContext* context, TfLiteNode* node) {
       return kTfLiteOk;
     }
     case kRsqrtV2:
+      if (RunRsqrt(context, c, e->chain)) return kTfLiteOk;
       return g_original[kind].invoke(context, node);
     case kMulGamma:
       g_deferred = CanDefer(context, c, e->chain);
@@ -1009,6 +1134,14 @@ long LayerNormTableCheck(long* entries) {
   long bad = 0, n = 0;
   for (int c = 0; c < kMaxTableChains; ++c) {
     ChainTables& ct = g_tables[c];
+    if (ct.means_ready) {
+      for (const FastMean* f : {&ct.mean_x, &ct.mean_d}) {
+        for (int sum = -128 * f->count; sum <= 127 * f->count; ++sum) {
+          bad += MeanOfRow(*f, sum) != MeanOfRow(&f->d, sum, f->count);
+          ++n;
+        }
+      }
+    }
     for (Table* t : {&ct.sd, &ct.s, &ct.b, &ct.c, &ct.a, &ct.y}) {
       if (t->kind == 0) continue;
       for (int k = -128; k < 128; ++k) {
