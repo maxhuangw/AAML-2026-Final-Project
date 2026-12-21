@@ -412,8 +412,12 @@ wire id_rs1_hazard = (decode_rs1 != 5'd0) &
 // compare + the ALU's carry-chain adder on the path feeding
 // redirect_valid_o, which fans out to the whole frontend instruction
 // buffer's flush logic and blew timing by -2.8ns when first tried.
-wire [31:0] id_jalr_target = reg_data1_out + decode_imm;
-wire        id_jalr_target_valid = ~id_rs1_hazard;
+//
+// The register file writes on negedge, so this path only gets half a cycle:
+// skip the adder and trust the target only when the offset is 0, as in every
+// `ret`. Any other offset counts as mispredicted and takes the normal flush.
+wire [31:0] id_jalr_target = reg_data1_out;
+wire        id_jalr_target_valid = ~id_rs1_hazard & (ID_inst_out[31:20] == 12'd0);
 
 // EX's own live-signal-derived reg_wr_en, shared by both the pending buffer
 // (below) and the direct/normal path -- ~EX_is_mem_op: a load/store/CBO/

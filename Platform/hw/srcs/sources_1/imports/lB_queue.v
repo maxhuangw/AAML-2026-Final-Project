@@ -33,7 +33,10 @@ reg [CNT_WIDTH-1:0] count;
 
 wire empty = (count == 0);
 wire full  = (count == DEPTH);
-wire accept = ~full | pop_i;
+// Fetch_ctrl stops at DEPTH-2 entries and at most one fetch is in flight, so the
+// queue never holds more than DEPTH-1 and never fills. pop_i is left out here to
+// keep the pipeline stall path off the write enables.
+wire accept = ~full;
 wire valid  = ~empty;
 
 integer i;
@@ -48,9 +51,6 @@ always @(posedge clk_i or negedge rst_n) begin
         wr_ptr <= 0;
         rd_ptr <= 0;
         count  <= 0;
-        for (i = 0; i < DEPTH; i = i + 1) begin
-            ram_q[i] <= 0;
-        end
     end else if (flush_i)begin // flush
 		wr_ptr <= 0;
 		rd_ptr <= 0;
@@ -58,7 +58,6 @@ always @(posedge clk_i or negedge rst_n) begin
 	end else begin
         // Push
         if (accept && push_i) begin
-            ram_q[wr_ptr] <= data_i;
             wr_ptr <= (wr_ptr == DEPTH - 1) ? 0 : wr_ptr + 1;
         end
 
@@ -76,6 +75,18 @@ always @(posedge clk_i or negedge rst_n) begin
             default: count <= count;
         endcase
 
+    end
+end
+
+// Separate from the flush logic: a write on a flush cycle is never read, and
+// this keeps the redirect path off the 16 entries' clock enables.
+always @(posedge clk_i or negedge rst_n) begin
+    if (~rst_n) begin
+        for (i = 0; i < DEPTH; i = i + 1) begin
+            ram_q[i] <= 0;
+        end
+    end else if (accept && push_i) begin
+        ram_q[wr_ptr] <= data_i;
     end
 end
 
