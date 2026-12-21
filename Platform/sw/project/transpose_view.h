@@ -53,6 +53,21 @@ int PaddableOutput(const tflite::Model* model, int op_index, int* bytes);
 void AddPaddedTensor(int tensor);
 bool HasPaddedRoom(int tensor);
 
+// The tensors around one attention SOFTMAX, by index; -1 where the graph does
+// not have the expected ops or something else reads a tensor in between.
+//     query, key --(split heads)--> scores --MUL, ADD, ADD--> SOFTMAX: probs
+//     probs x V: context --(merge heads)--> FULLY_CONNECTED: output
+struct AttentionBlock {
+  int query, key;       // FULLY_CONNECTED outputs, only used for the scores
+  int scores, probs;
+  int context, output;  // set together; the head merge is a planned view
+};
+// Called by the planner once the views are planned. ClearTransposeViews
+// forgets these too.
+void RecordAttentionBlocks(const tflite::Model* model);
+// The block that has `tensor` in one of the roles above, or nullptr.
+const AttentionBlock* AttentionBlockOf(int tensor);
+
 // Host test hook. Disabled: a planned TRANSPOSE permutes its shared buffer
 // for real, and BATCH_MATMUL sees ordinary tensors.
 void SetTransposeViewsEnabled(bool enabled);

@@ -16,6 +16,9 @@ int g_view_count = 0;
 constexpr int kMaxPadded = 64;
 int g_padded[kMaxPadded];
 int g_padded_count = 0;
+constexpr int kMaxBlocks = 32;
+AttentionBlock g_blocks[kMaxBlocks];
+int g_block_count = 0;
 bool g_enabled = true;
 
 struct Graph {
@@ -38,6 +41,22 @@ struct Graph {
       }
     }
     return n;
+  }
+  // The one op that reads `tensor`, as its input `input`, if nothing else
+  // does; else nullptr.
+  const tflite::Operator* OnlyReader(int tensor, unsigned input) const {
+    if (Readers(tensor) != 1 || IsGraphInputOrOutput(tensor)) return nullptr;
+    for (int i = 0; i < ops(); ++i) {
+      const auto* in = Op(i)->inputs();
+      if (in != nullptr && in->size() > input &&
+          static_cast<int>(in->Get(input)) == tensor) {
+        return Op(i);
+      }
+    }
+    return nullptr;
+  }
+  bool Is(const tflite::Operator* op, tflite::BuiltinOperator code) const {
+    return op != nullptr && Code(op) == code;
   }
   const tflite::Operator* Producer(int tensor) const {
     for (int i = 0; i < ops(); ++i) {
@@ -94,7 +113,97 @@ bool Feeds(const Graph& g, int tensor) {
   return n > 0;
 }
 
+// The FULLY_CONNECTED output that reaches `tensor` through RESHAPE and
+// TRANSPOSE only, when nothing else reads it or the tensors in between.
+int ProjectionBehind(const Graph& g, int tensor) {
+  for (;;) {
+    if (g.Readers(tensor) != 1 || g.IsGraphInputOrOutput(tensor)) return -1;
+    const tflite::Operator* op = g.Producer(tensor);
+    if (op == nullptr || op->outputs()->size() != 1) return -1;
+    if (g.Code(op) == tflite::BuiltinOperator_FULLY_CONNECTED) return tensor;
+    if (g.Code(op) != tflite::BuiltinOperator_RESHAPE &&
+        g.Code(op) != tflite::BuiltinOperator_TRANSPOSE) {
+      return -1;
+    }
+    tensor = op->inputs()->Get(0);
+  }
+}
+
+// Follows the probabilities through P x V, the head merge and the output
+// projection, filling b->context and b->output.
+void FindOutputSide(const Graph& g, AttentionBlock* b) {
+  const auto* matmul = g.OnlyReader(b->probs, 0);
+  if (!g.IsHeadwiseMatMul(matmul) ||
+      matmul->builtin_options_as_BatchMatMulOptions()->adj_y()) {
+    return;
+  }
+  const int context = matmul->outputs()->Get(0);
+  const auto* merge = g.OnlyReader(context, 0);
+  if (!g.Is(merge, tflite::BuiltinOperator_TRANSPOSE)) return;
+  const int merged = merge->outputs()->Get(0);
+  if (!IsTransposeView(context, merged)) return;
+  int flat = merged;
+  const auto* reader = g.OnlyReader(flat, 0);
+  if (g.Is(reader, tflite::BuiltinOperator_RESHAPE)) {
+    flat = reader->outputs()->Get(0);
+    reader = g.OnlyReader(flat, 0);
+  }
+  if (!g.Is(reader, tflite::BuiltinOperator_FULLY_CONNECTED)) return;
+  // One input row of the projection must be one token: heads * depth bytes.
+  const auto* shape = g.T(merged)->shape();  // [1, tokens, heads, depth]
+  const auto* in = g.T(flat)->shape();
+  const int output = reader->outputs()->Get(0);
+  if (in == nullptr || in->size() < 1 || g.IsGraphInputOrOutput(output) ||
+      g.T(output)->type() != tflite::TensorType_INT8 ||
+      static_cast<int>(in->Get(in->size() - 1)) !=
+          shape->Get(2) * shape->Get(3)) {
+    return;
+  }
+  b->context = context;
+  b->output = output;
+}
+
 }  // namespace
+
+void RecordAttentionBlocks(const tflite::Model* model) {
+  if (model->subgraphs()->size() != 1) return;
+  const Graph g = {model, model->subgraphs()->Get(0)};
+  for (int i = 0; i < g.ops() && g_block_count < kMaxBlocks; ++i) {
+    const tflite::Operator* softmax = g.Op(i);
+    if (g.Code(softmax) != tflite::BuiltinOperator_SOFTMAX) continue;
+    AttentionBlock b = {-1, -1, -1, softmax->outputs()->Get(0), -1, -1};
+    // Back through ADD, ADD, MUL to the matmul that makes the scores.
+    int t = softmax->inputs()->Get(0);
+    bool ok = true;
+    for (tflite::BuiltinOperator code :
+         {tflite::BuiltinOperator_ADD, tflite::BuiltinOperator_ADD,
+          tflite::BuiltinOperator_MUL}) {
+      const tflite::Operator* op = ok ? g.Producer(t) : nullptr;
+      ok = g.Is(op, code) && g.Readers(t) == 1 && !g.IsGraphInputOrOutput(t);
+      if (ok) t = op->inputs()->Get(0);
+    }
+    const tflite::Operator* matmul = ok ? g.Producer(t) : nullptr;
+    if (!g.IsHeadwiseMatMul(matmul) || g.Readers(t) != 1 ||
+        g.IsGraphInputOrOutput(t)) {
+      continue;
+    }
+    b.scores = t;
+    b.query = ProjectionBehind(g, matmul->inputs()->Get(0));
+    b.key = ProjectionBehind(g, matmul->inputs()->Get(1));
+    FindOutputSide(g, &b);
+    g_blocks[g_block_count++] = b;
+  }
+}
+
+const AttentionBlock* AttentionBlockOf(int tensor) {
+  for (int i = 0; i < g_block_count; ++i) {
+    const AttentionBlock& b = g_blocks[i];
+    for (int t : {b.query, b.key, b.scores, b.probs, b.context, b.output}) {
+      if (t >= 0 && t == tensor) return &b;
+    }
+  }
+  return nullptr;
+}
 
 bool TransposeCanBeView(const tflite::Model* model, int op_index) {
   if (model->subgraphs()->size() != 1) return false;
@@ -134,6 +243,7 @@ bool TransposeCanBeView(const tflite::Model* model, int op_index) {
 void ClearTransposeViews() {
   g_view_count = 0;
   g_padded_count = 0;
+  g_block_count = 0;
 }
 bool HasRoomForTransposeView() { return g_view_count < kMaxViews; }
 

@@ -13,6 +13,8 @@
 // Environment:
 //   FUSED_FIRST=1   run the fused pass before the original one in each case
 //                   (on the board the first Invoke is the fused one)
+//   NO_SOFTMAX_TRACE=1  compare only LayerNorm and model outputs, letting the
+//                   fused softmax skip rows that no op reads, as on the board
 //   ARENA_FILL=0xNN fill the tensor arena with this byte before allocation
 //                   (unset: left uninitialized, useful under valgrind)
 #include <cstdint>
@@ -38,6 +40,7 @@ namespace {
 
 constexpr int kLayerNorms = 17;
 constexpr int kSoftmaxes = 8;
+const bool g_trace_softmax = getenv("NO_SOFTMAX_TRACE") == nullptr;
 constexpr size_t kArenaSize = 16 * 1024 * 1024;
 
 typedef std::vector<std::vector<int8_t>> Traces;
@@ -64,7 +67,7 @@ bool Invoke(tflite::MicroInterpreter* interp, bool fused, Run* run) {
   aaml::SetAddTableEnabled(fused);
   aaml::SetTransposeFastEnabled(fused);
   aaml::SetTransposeViewsEnabled(fused);
-  aaml::SetSoftmaxTrace(TraceSoftmax);
+  aaml::SetSoftmaxTrace(g_trace_softmax ? TraceSoftmax : nullptr);
   g_ln.clear();
   g_sm.clear();
   if (interp->Invoke() != kTfLiteOk) return false;
@@ -165,8 +168,9 @@ int main(int argc, char** argv) {
     const int bad_ln = Compare(ref.ln, got.ln, &ln_bytes);
     const int bad_sm = Compare(ref.sm, got.sm, &sm_bytes);
     const bool out_ok = got.out == ref.out;
+    const size_t softmaxes = g_trace_softmax ? kSoftmaxes : 0;
     const bool counts_ok = ref.ln.size() == kLayerNorms && got.ln.size() == kLayerNorms &&
-                           ref.sm.size() == kSoftmaxes && got.sm.size() == kSoftmaxes;
+                           ref.sm.size() == softmaxes && got.sm.size() == softmaxes;
     printf("case %2d (%s): layernorm fused=%d bad=%d (%ld B) | softmax fused=%d bad=%d (%ld B)"
            " | output %s\n",
            k, k < samples ? "public" : "random", aaml::LayerNormFusedChainCount(), bad_ln,
@@ -174,6 +178,8 @@ int main(int argc, char** argv) {
            out_ok ? "same" : "DIFF");
     failures += bad_ln + bad_sm + !out_ok + !counts_ok;
   }
+  printf("attention layers whose scores are not computed: %d\n",
+         aaml::AttentionConstantChainCount());
   const long bad_table = aaml::AddTableExhaustiveCheck();
   printf("add tables: %d nodes, %ld of %d entries differ from TFLM AddFunc\n",
          aaml::AddTableNodeCount(), bad_table, aaml::AddTableNodeCount() * 65536);

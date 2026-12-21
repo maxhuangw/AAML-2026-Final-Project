@@ -462,7 +462,7 @@ struct Layout {
 void EvalHeadwise(const OpData& data, const TfLiteEvalTensor& lhs,
                   Layout lhs_layout, const TfLiteEvalTensor& rhs,
                   bool rhs_interleaved, bool adj_y, TfLiteEvalTensor* output,
-                  Layout output_layout) {
+                  Layout output_layout, bool first_row_only) {
   const FullyConnectedParams params = MakeInt8Params(data);
   const int heads = lhs.dims->data[1];
   const int m = lhs.dims->data[2], k = lhs.dims->data[3];
@@ -479,18 +479,19 @@ void EvalHeadwise(const OpData& data, const TfLiteEvalTensor& lhs,
   const int a_step = lhs_layout.interleaved ? k : m * strides.a;
   const int b_step = rhs_interleaved ? rhs_cols : rhs_rows * strides.b;
   const int c_step = output_layout.interleaved ? n : m * strides.c;
+  const int rows = first_row_only ? 1 : m;
   for (int h = 0; h < heads; ++h) {
     const int8_t* a = lhs.data.int8 + h * a_step;
     const int8_t* b = rhs.data.int8 + h * b_step;
     int8_t* c = output->data.int8 + h * c_step;
-    if (aaml::NpuGemmInt8Strided(a, b, nullptr, m, n, k, strides, params, c,
+    if (aaml::NpuGemmInt8Strided(a, b, nullptr, rows, n, k, strides, params, c,
                                  true,
                                  adj_y ? aaml::GemmRhsLayout::kRowsOfK
                                        : aaml::GemmRhsLayout::kRowsOfN)) {
       continue;
     }
     // As the reference: reference_ops::BatchMatMul<int8_t, int32_t>.
-    for (int i = 0; i < m; ++i) {
+    for (int i = 0; i < rows; ++i) {
       for (int j = 0; j < n; ++j) {
         int32_t acc = 0;
         for (int d = 0; d < k; ++d) {
@@ -583,6 +584,7 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
 
   const int lhs_index = node->inputs->data[0];
   const int output_index = node->outputs->data[0];
+  if (aaml::AttentionOutputUnused(context, output_index)) return kTfLiteOk;
   const Layout lhs_layout = {aaml::OperandIsInterleaved(lhs_index),
                              aaml::AttentionTensorIsPadded(context, lhs_index)};
   const bool rhs_interleaved = aaml::OperandIsInterleaved(node->inputs->data[1]);
@@ -593,7 +595,8 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
       output_layout.interleaved || output_layout.padded) {
     TF_LITE_ENSURE(context, op_data->quantization != nullptr && !adj_x);
     EvalHeadwise(*op_data, *lhs, lhs_layout, *rhs, rhs_interleaved, adj_y,
-                 output, output_layout);
+                 output, output_layout,
+                 aaml::AttentionRowsEqual(context, output_index));
     return kTfLiteOk;
   }
 

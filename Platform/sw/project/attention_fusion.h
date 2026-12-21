@@ -24,6 +24,15 @@
 //    alive; the two ADDs do nothing; SOFTMAX reads the buffer. With one mask
 //    value per column, SOFTMAX instead looks up each row as it needs it.
 //
+// 3. When the ADDs' output scales are so coarse that t3 is the same for every
+//    score, whatever the mask value, the scores cannot affect the model
+//    output. That depends on the quantization parameters and constants alone
+//    and is decided at Prepare. For such a chain the scores, and the query and
+//    key projections behind them, are not computed (AttentionOutputUnused),
+//    and as each row of the probabilities is then the same, P x V and the
+//    output projection are computed for one token and copied
+//    (AttentionRowsEqual).
+//
 // The ops of a chain must run in order; otherwise Invoke returns an error.
 namespace aaml {
 
@@ -37,9 +46,18 @@ TfLiteRegistration WrapAttentionSoftmax(const TfLiteRegistration& original);
 // scores and before it reads the probabilities.
 bool AttentionTensorIsPadded(TfLiteContext* context, int tensor);
 
+// Whether nothing the model computes depends on this tensor, so the op that
+// makes it need not run.
+bool AttentionOutputUnused(TfLiteContext* context, int tensor);
+// For the output of P x V or of the output projection: whether all tokens have
+// the same row. P x V then writes the first token only, and the projection
+// reads only that one but writes every row.
+bool AttentionRowsEqual(TfLiteContext* context, int tensor);
+
 // Host test hooks. Disabled: every op runs its original kernel.
 void SetAttentionFusionEnabled(bool enabled);
 int AttentionFusedChainCount();
+int AttentionConstantChainCount();  // chains whose scores are unused
 // index counts SOFTMAX ops since the last SetSoftmaxTrace call.
 typedef void (*SoftmaxTraceFn)(int index, const int8_t* p, int size);
 void SetSoftmaxTrace(SoftmaxTraceFn fn);

@@ -37,6 +37,7 @@ struct Entry {
 
 struct Chain {
   int entry[4];  // indexed by Role
+  bool constant;  // t3 does not depend on the scores
 };
 
 TfLiteRegistration g_original[kKinds];
@@ -47,6 +48,9 @@ bool g_enabled = true;
 SoftmaxTraceFn g_trace = nullptr;
 Chain g_chains[kMaxChains];
 int g_chain_count = 0;
+// SOFTMAX nodes whose chain ScoresNeverMatter, found at Prepare.
+const TfLiteNode* g_constant_nodes[kMaxChains];
+int g_constant_node_count = 0;
 int g_softmax_seen = 0;  // trace index within one Invoke
 
 int g_active_chain = -1;
@@ -367,6 +371,48 @@ bool MatchChain(TfLiteContext* context, int softmax, Chain* c) {
   return true;
 }
 
+// t3 for a score whose t1 is known.
+struct ChainParams {
+  int8_t c0, c2;
+  ArithmeticParams p1, p2, p3;
+
+  ChainParams(TfLiteContext* context, const Chain& c) {
+    const Entry& ec = g_entries[c.entry[kScale]];
+    const Entry& em = g_entries[c.entry[kMask]];
+    const Entry& eb = g_entries[c.entry[kBias]];
+    c0 = Eval(context, ec.in1)->data.int8[0];
+    c2 = Eval(context, eb.in1)->data.int8[0];
+    p1 = MulParams(static_cast<const tflite::OpDataMul*>(ec.node->user_data));
+    p2 = AddParams(static_cast<const tflite::OpDataAdd*>(em.node->user_data));
+    p3 = AddParams(static_cast<const tflite::OpDataAdd*>(eb.node->user_data));
+  }
+  int8_t T1(int score) const { return Mul(static_cast<int8_t>(score), c0, p1); }
+  int8_t T3(int8_t t1, int8_t mask) const { return Add(Add(t1, mask, p2), c2, p3); }
+};
+
+// Whether t3 is the same for all 256 scores, for each of the 256 mask values.
+bool ScoresNeverMatter(TfLiteContext* context, const Chain& c) {
+  const ChainParams p(context, c);
+  int8_t lo = 127, hi = -128;
+  for (int x = -128; x < 128; ++x) {
+    const int8_t t1 = p.T1(x);
+    lo = std::min(lo, t1);
+    hi = std::max(hi, t1);
+  }
+  // Requantization with positive multipliers never decreases when its input
+  // grows, so t3 at the ends bounds t3 in between.
+  if (p.p2.input1_multiplier < 0 || p.p2.output_multiplier < 0 ||
+      p.p3.input1_multiplier < 0 || p.p3.output_multiplier < 0) {
+    return false;
+  }
+  for (int m = -128; m < 128; ++m) {
+    if (p.T3(lo, static_cast<int8_t>(m)) != p.T3(hi, static_cast<int8_t>(m))) {
+      return false;
+    }
+  }
+  return true;
+}
+
 void Resolve(TfLiteContext* context) {
   g_chain_count = 0;
   for (int i = 0; i < g_entry_count; ++i) {
@@ -383,6 +429,10 @@ void Resolve(TfLiteContext* context) {
     for (int r = 0; r < 4; ++r) {
       g_entries[c.entry[r]].chain = g_chain_count;
       g_entries[c.entry[r]].role = static_cast<Role>(r);
+    }
+    c.constant = false;
+    for (int k = 0; k < g_constant_node_count; ++k) {
+      c.constant |= g_constant_nodes[k] == g_entries[i].node;
     }
     g_chains[g_chain_count++] = c;
   }
@@ -475,7 +525,9 @@ bool AllInRange(const int8_t* x, int n, int lo, int hi) {
 // that this is nearly every row.
 class PendingSoftmax {
  public:
-  PendingSoftmax(const ExpTable& t, int8_t* out) : t_(t), out_(out) {}
+  // row_step > 1: only every row_step-th row of the output is needed.
+  PendingSoftmax(const ExpTable& t, int8_t* out, int row_step = 1)
+      : t_(t), out_(out), row_step_(row_step) {}
 
   void Run() {
     const int depth = g_scores_depth, stride = g_scores_stride;
@@ -485,7 +537,7 @@ class PendingSoftmax {
       int max;
       const int8_t* t3 = ScoreRow(0, &max);
       SoftmaxRow(t_, t3, max, g_flat_row, depth, stride);
-      for (int r = 0; r < rows; ++r) CopyFlatRow(r);
+      for (int r = 0; r < rows; r += row_step_) CopyFlatRow(r);
       return;
     }
     const bool flat_check =
@@ -532,6 +584,7 @@ class PendingSoftmax {
   alignas(4) static int8_t g_flat_row[kMaxDepth + 4];
   const ExpTable& t_;
   int8_t* out_;
+  const int row_step_;
   int lo_ = 1, hi_ = 0;  // empty range: nothing known yet
   bool flat_ready_ = false;
 };
@@ -568,22 +621,15 @@ bool ChainIsPadded(TfLiteContext* context, const Chain& c) {
 }
 
 TfLiteStatus RunScores(TfLiteContext* context, const Chain& c) {
-  const Entry& ec = g_entries[c.entry[kScale]];
-  const Entry& em = g_entries[c.entry[kMask]];
-  const Entry& eb = g_entries[c.entry[kBias]];
-  const TfLiteEvalTensor* scores = Eval(context, ec.in0);
-  const TfLiteEvalTensor* mask = Eval(context, em.in1);
-  const int8_t c0 = Eval(context, ec.in1)->data.int8[0];
-  const int8_t c2 = Eval(context, eb.in1)->data.int8[0];
-  const ArithmeticParams p1 =
-      MulParams(static_cast<const tflite::OpDataMul*>(ec.node->user_data));
-  const ArithmeticParams p2 =
-      AddParams(static_cast<const tflite::OpDataAdd*>(em.node->user_data));
-  const ArithmeticParams p3 =
-      AddParams(static_cast<const tflite::OpDataAdd*>(eb.node->user_data));
+  const TfLiteEvalTensor* scores =
+      Eval(context, g_entries[c.entry[kScale]].in0);
+  const TfLiteEvalTensor* mask = Eval(context, g_entries[c.entry[kMask]].in1);
+  const ChainParams p(context, c);
 
   int8_t t1[256];
-  for (int x = -128; x < 128; ++x) t1[x + 128] = Mul(x, c0, p1);
+  for (int x = -128; x < 128; ++x) {
+    t1[x + 128] = c.constant && x > -128 ? t1[0] : p.T1(x);
+  }
   std::memset(g_lut_ready, 0, sizeof(g_lut_ready));
 
   const int n = FlatSize(scores);
@@ -594,7 +640,11 @@ TfLiteStatus RunScores(TfLiteContext* context, const Chain& c) {
   const auto lut_for = [&](int8_t mv) -> const int8_t* {
     int8_t* lut = g_lut[mv + 128];
     if (!g_lut_ready[mv + 128]) {
-      for (int x = 0; x < 256; ++x) lut[x] = Add(Add(t1[x], mv, p2), c2, p3);
+      if (c.constant) {
+        std::memset(lut, p.T3(t1[0], mv), 256);
+      } else {
+        for (int x = 0; x < 256; ++x) lut[x] = p.T3(t1[x], mv);
+      }
       g_lut_ready[mv + 128] = true;
     }
     return lut + 128;
@@ -687,7 +737,13 @@ TfLiteStatus Invoke(Kind kind, TfLiteContext* context, TfLiteNode* node) {
         if (t != nullptr && safe && depth == g_scores_depth &&
             rows * depth == n) {
           g_scores_pending = false;
-          PendingSoftmax(*t, out).Run();
+          // P x V may need only the first row of each head.
+          const TfLiteIntArray* dims = Eval(context, e->out)->dims;
+          const AttentionBlock* block = AttentionBlockOf(e->out);
+          const bool one_row = g_trace == nullptr && block != nullptr &&
+                               AttentionRowsEqual(context, block->context);
+          PendingSoftmax(*t, out, one_row ? dims->data[dims->size - 2] : 1)
+              .Run();
           TraceSoftmax(context, node, g_scores_stride);
           return kTfLiteOk;
         }
@@ -711,6 +767,7 @@ TfLiteStatus Prepare(Kind kind, TfLiteContext* context, TfLiteNode* node) {
   bool seen = false;
   for (int i = 0; i < g_entry_count; ++i) seen |= g_entries[i].node == node;
   if (g_resolved || seen) {
+    g_constant_node_count = 0;
     g_entry_count = 0;
     g_resolved = false;
   }
@@ -733,6 +790,12 @@ TfLiteStatus Prepare(Kind kind, TfLiteContext* context, TfLiteNode* node) {
   e.in1_const = node->inputs->size > 1 && InputIsConst(context, node, 1);
   e.chain = -1;
   e.role = kNone;
+  Chain c;
+  if (kind == kSoftmax && g_constant_node_count < kMaxChains &&
+      MatchChain(context, g_entry_count - 1, &c) &&
+      ScoresNeverMatter(context, c)) {
+    g_constant_nodes[g_constant_node_count++] = node;
+  }
   return kTfLiteOk;
 }
 
@@ -780,6 +843,45 @@ bool AttentionTensorIsPadded(TfLiteContext* context, int tensor) {
   return false;
 }
 
+namespace {
+// The chain of the block, if it runs fused and its scores never matter.
+const Chain* ConstantChain(TfLiteContext* context, const AttentionBlock* b) {
+  if (!g_enabled || b == nullptr) return nullptr;
+  if (!g_resolved) Resolve(context);
+  for (int i = 0; i < g_chain_count; ++i) {
+    const Chain& c = g_chains[i];
+    if (g_entries[c.entry[kScale]].in0 == b->scores &&
+        g_entries[c.entry[kProb]].out == b->probs) {
+      return c.constant ? &c : nullptr;
+    }
+  }
+  return nullptr;
+}
+}  // namespace
+
+bool AttentionOutputUnused(TfLiteContext* context, int tensor) {
+  const AttentionBlock* b = AttentionBlockOf(tensor);
+  return b != nullptr &&
+         (tensor == b->query || tensor == b->key || tensor == b->scores) &&
+         ConstantChain(context, b) != nullptr;
+}
+
+bool AttentionRowsEqual(TfLiteContext* context, int tensor) {
+  const AttentionBlock* b = AttentionBlockOf(tensor);
+  if (b == nullptr || tensor < 0 ||
+      (tensor != b->context && tensor != b->output) ||
+      !OutputIsInterleaved(b->context)) {
+    return false;
+  }
+  const Chain* c = ConstantChain(context, b);
+  if (c == nullptr) return false;
+  // t3 is then a function of the mask alone: the same in each row if the mask
+  // has one value per column.
+  const TfLiteEvalTensor* probs = Eval(context, b->probs);
+  const TfLiteEvalTensor* mask = Eval(context, g_entries[c->entry[kMask]].in1);
+  return FlatSize(mask) == probs->dims->data[probs->dims->size - 1];
+}
+
 void SetAttentionFusionEnabled(bool enabled) {
   g_enabled = enabled;
   g_resolved = false;
@@ -788,6 +890,12 @@ void SetAttentionFusionEnabled(bool enabled) {
 }
 
 int AttentionFusedChainCount() { return g_chain_count; }
+
+int AttentionConstantChainCount() {
+  int n = 0;
+  for (int i = 0; i < g_chain_count; ++i) n += g_chains[i].constant;
+  return n;
+}
 
 void SetSoftmaxTrace(SoftmaxTraceFn fn) {
   g_trace = fn;

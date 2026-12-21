@@ -15,12 +15,15 @@ limitations under the License.
 
 #include "tensorflow/lite/micro/kernels/fully_connected.h"
 
+#include <cstring>
+
 #include "tensorflow/lite/c/builtin_op_data.h"
 #include "tensorflow/lite/c/common.h"
 #include "tensorflow/lite/kernels/internal/reference/fully_connected.h"
 #include "tensorflow/lite/kernels/internal/reference/integer_ops/fully_connected.h"
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/micro_log.h"
+#include "attention_fusion.h"
 
 namespace tflite {
 namespace {
@@ -114,6 +117,31 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
     case kTfLiteInt8: {
       switch (filter->type) {
         case kTfLiteInt8: {
+          // PROJECT PATCH: projections of an attention layer whose scores
+          // cannot affect the output (project/attention_fusion.h).
+          const int output_index = node->outputs->data[0];
+          if (aaml::AttentionOutputUnused(context, output_index)) break;
+          if (aaml::AttentionRowsEqual(context, output_index)) {
+            const RuntimeShape in = tflite::micro::GetTensorShape(input);
+            const RuntimeShape out = tflite::micro::GetTensorShape(output);
+            const int in_depth = in.Dims(in.DimensionsCount() - 1);
+            const int out_depth = out.Dims(out.DimensionsCount() - 1);
+            const int32_t in_row[2] = {1, in_depth};
+            const int32_t out_row[2] = {1, out_depth};
+            int8_t* const first = tflite::micro::GetTensorData<int8_t>(output);
+            tflite::reference_ops::FullyConnected(
+                FullyConnectedParamsQuantized(data), RuntimeShape(2, in_row),
+                tflite::micro::GetTensorData<int8_t>(input),
+                tflite::micro::GetTensorShape(filter),
+                tflite::micro::GetTensorData<int8_t>(filter),
+                tflite::micro::GetTensorShape(bias),
+                tflite::micro::GetOptionalTensorData<int32_t>(bias),
+                RuntimeShape(2, out_row), first);
+            for (int at = out_depth; at < out.FlatSize(); at += out_depth) {
+              std::memcpy(first + at, first, out_depth);
+            }
+            break;
+          }
           tflite::reference_ops::FullyConnected(
               FullyConnectedParamsQuantized(data),
               tflite::micro::GetTensorShape(input),

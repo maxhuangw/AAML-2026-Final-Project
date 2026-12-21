@@ -374,6 +374,7 @@ TfLiteStatus AllocationInfoBuilder::MarkAllocationLifetimes(
       info->bytes = std::max(info->bytes, static_cast<size_t>(bytes));
       aaml::AddPaddedTensor(tensor);
     }
+    aaml::RecordAttentionBlocks(model_);
   }
   return kTfLiteOk;
 }
