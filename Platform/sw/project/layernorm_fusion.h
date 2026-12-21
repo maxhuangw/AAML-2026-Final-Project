@@ -20,6 +20,10 @@
 // When x comes from an ADD that add_table.h handles, m and v2 are computed in
 // that ADD, one row behind it, and staged until the ops that own them run.
 //
+// The lookup tables depend only on constants and quantization parameters. They
+// are filled when the chain's last op is prepared; a row that is missing at
+// inference is filled then.
+//
 // Every tensor is only read or written while TFLM's memory plan keeps it
 // alive: m and v2 are written by their own producers, RSQRT runs unchanged,
 // and y is computed when the final ADD runs, straight into its output. That

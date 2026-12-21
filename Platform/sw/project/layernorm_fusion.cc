@@ -439,6 +439,7 @@ ChainTables g_tables[kMaxTableChains];
 // chain's op parameters, so they stay valid across Invokes and inputs, and
 // are cleared when a set is handed to a different chain.
 const TfLiteNode* g_table_owner[kMaxTableChains];
+int g_prepared_chains = 0;  // chains PrepareTables has seen in this plan
 
 void ClaimTables(int chain, const TfLiteNode* owner) {
   if (chain >= kMaxTableChains || g_table_owner[chain] == owner) return;
@@ -814,6 +815,7 @@ struct Stats {
   Table* sd;  // null: compute the squared differences directly
 
   Stats(TfLiteContext* context, const Chain& c, int chain);
+  void FillSquares(int mean) const;  // row `mean` of *sd
   void Row(int r, const int8_t* row, int32_t sum) const;
 };
 
@@ -846,18 +848,20 @@ Stats::Stats(TfLiteContext* context, const Chain& c, int chain) {
   }
 }
 
+void Stats::FillSquares(int mean) const {
+  const AddQ q = sdq;
+  FillRowAddQ<kSqDiffKeySecond>(*sd, mean, q, [q](int32_t k, int32_t v) {
+    return SquaredDifferenceS(v, k, q);
+  });
+}
+
 // sum is the sum of the row's `depth` bytes.
 inline void Stats::Row(int r, const int8_t* row, int32_t sum) const {
   const int8_t mean = MeanOfRow(fast_x, sum);
   g_m[r] = mean;
   int32_t sum_sq = 0;
   if (sd != nullptr) {
-    if (!sd->ready[mean + 128]) {
-      const AddQ q = sdq;
-      FillRowAddQ<kSqDiffKeySecond>(*sd, mean, q, [q](int32_t k, int32_t v) {
-        return SquaredDifferenceS(v, k, q);
-      });
-    }
+    if (!sd->ready[mean + 128]) FillSquares(mean);
     const int8_t* sq = sd->v[mean + 128] + 128;
     int32_t q0 = 0, q1 = 0, q2 = 0, q3 = 0;
     int j = 0;
@@ -953,53 +957,72 @@ bool CanDefer(TfLiteContext* context, const Chain& c, int chain) {
   return xa == ya || xa + n <= ya || ya + n <= xa;
 }
 
-TfLiteStatus RunOutput(TfLiteContext* context, const Chain& c, int chain,
-                       int8_t* y_out) {
+// The five ops from kMulGamma to kAddOut: constants, parameters, and how each
+// table row is filled.
+struct OutputOps {
+  const int8_t* gamma;
+  const int8_t* beta;
+  int depth;
+  MulQ q_s, q_a, q_b;
+  AddQ q_c, q_y;
+
+  OutputOps(TfLiteContext* context, const Chain& c);
+  // The MUL tables, on the NPU when it takes them, and the rows of c.
+  void ReadyConstantTables(ChainTables& t) const;
+  const int8_t* RowS(ChainTables& t, int rs) const {
+    const MulQ q = q_s;
+    return Row(t.s, rs, [q](int32_t k, int32_t v) { return MulS(k, v, q); });
+  }
+  const int8_t* RowB(ChainTables& t, int m) const {
+    const MulQ q = q_b;
+    return Row(t.b, m, [q](int32_t k, int32_t v) { return MulS(k, v, q); });
+  }
+  void ReadyA(ChainTables& t, int lo, int hi) const {
+    const MulQ q = q_a;
+    ReadyRows(t.a, lo, hi, [&t, q](int s) {
+      Fill(t.a, s, [q](int32_t k, int32_t v) { return MulS(v, k, q); });
+    });
+  }
+  void ReadyC(ChainTables& t, int lo, int hi) const {
+    const AddQ& q = q_c;
+    ReadyRows(t.c, lo, hi, [&t, &q](int key) {
+      FillRowAddQ<kSubKeyFirst>(t.c, key, q, [q](int32_t k, int32_t v) {
+        return AddSubS<-1>(k, v, q);
+      });
+    });
+  }
+  void ReadyY(ChainTables& t, int lo, int hi) const {
+    const AddQ& q = q_y;
+    ReadyRows(t.y, lo, hi, [&t, &q](int key) {
+      FillRowAddQ<kAddKeySecond>(t.y, key, q, [q](int32_t k, int32_t v) {
+        return AddSubS<+1>(v, k, q);
+      });
+    });
+  }
+};
+
+OutputOps::OutputOps(TfLiteContext* context, const Chain& c) {
   const Entry& eg = g_entries[c.entry[kMulGamma]];
   const Entry& ex = g_entries[c.entry[kMulX]];
   const Entry& em = g_entries[c.entry[kMulM]];
   const Entry& eb = g_entries[c.entry[kSubBeta]];
   const Entry& eo = g_entries[c.entry[kAddOut]];
-  const int8_t* rs = Eval(context, eg.in0)->data.int8;
-  const int8_t* gamma = Eval(context, eg.in1)->data.int8;
-  const int8_t* x = Eval(context, ex.in0)->data.int8;
-  const int8_t* m = Eval(context, em.in0)->data.int8;
-  const int8_t* beta = Eval(context, eb.in0)->data.int8;
-  const ArithmeticParams p_s =
-      MulParams(static_cast<const tflite::OpDataMul*>(eg.node->user_data));
-  const ArithmeticParams p_a =
-      MulParams(static_cast<const tflite::OpDataMul*>(ex.node->user_data));
-  const ArithmeticParams p_b =
-      MulParams(static_cast<const tflite::OpDataMul*>(em.node->user_data));
-  const ArithmeticParams p_c =
-      SubParams(static_cast<const tflite::OpDataSub*>(eb.node->user_data));
-  const ArithmeticParams p_y =
-      AddParams(static_cast<const tflite::OpDataAdd*>(eo.node->user_data));
-  const MulQ q_s = MakeMulQ(p_s), q_a = MakeMulQ(p_a), q_b = MakeMulQ(p_b);
-  const AddQ q_c = MakeAddQ(p_c), q_y = MakeAddQ(p_y);
-  const int depth = c.depth;
-  if (chain >= kMaxTableChains) {
-    for (int r = 0; r < c.rows; ++r) {
-      const int8_t* row = x + r * depth;
-      int8_t* out = y_out + r * depth;
-      const int32_t rs_r = rs[r], m_r = m[r];
-      for (int j = 0; j < depth; ++j) {
-        const int8_t s = MulS(rs_r, gamma[j], q_s);
-        const int8_t a = MulS(row[j], s, q_a);
-        const int8_t b = MulS(m_r, s, q_b);
-        const int8_t cc = AddSubS<-1>(beta[j], b, q_c);
-        out[j] = AddSubS<+1>(a, cc, q_y);
-      }
-    }
-    return kTfLiteOk;
-  }
-  // Same five ops, each through its table (see ChainTables).
-  ChainTables& t = g_tables[chain];
-  const auto s_fn = [q_s](int32_t k, int32_t v) { return MulS(k, v, q_s); };
-  const auto b_fn = [q_b](int32_t k, int32_t v) { return MulS(k, v, q_b); };
-  const auto c_fn = [q_c](int32_t k, int32_t v) { return AddSubS<-1>(k, v, q_c); };
-  const auto a_fn = [q_a](int32_t k, int32_t v) { return MulS(v, k, q_a); };
-  const auto y_fn = [q_y](int32_t k, int32_t v) { return AddSubS<+1>(v, k, q_y); };
+  gamma = Eval(context, eg.in1)->data.int8;
+  beta = Eval(context, eb.in0)->data.int8;
+  depth = c.depth;
+  q_s = MakeMulQ(
+      MulParams(static_cast<const tflite::OpDataMul*>(eg.node->user_data)));
+  q_a = MakeMulQ(
+      MulParams(static_cast<const tflite::OpDataMul*>(ex.node->user_data)));
+  q_b = MakeMulQ(
+      MulParams(static_cast<const tflite::OpDataMul*>(em.node->user_data)));
+  q_c = MakeAddQ(
+      SubParams(static_cast<const tflite::OpDataSub*>(eb.node->user_data)));
+  q_y = MakeAddQ(
+      AddParams(static_cast<const tflite::OpDataAdd*>(eo.node->user_data)));
+}
+
+void OutputOps::ReadyConstantTables(ChainTables& t) const {
   if (!t.mul_tried) {
     t.mul_tried = true;
     t.gamma_lo = *std::min_element(gamma, gamma + depth);
@@ -1010,10 +1033,36 @@ TfLiteStatus RunOutput(TfLiteContext* context, const Chain& c, int chain,
     FillMulTable(t.b, q_b.in1, q_b.in2, q_b);
     FillMulTable(t.a, q_a.in2, q_a.in1, q_a);  // key is MUL's second input
   }
-  const auto fill_c = [&](int k) { FillRowAddQ<kSubKeyFirst>(t.c, k, q_c, c_fn); };
-  const auto fill_a = [&](int k) { Fill(t.a, k, a_fn); };
-  const auto fill_y = [&](int k) { FillRowAddQ<kAddKeySecond>(t.y, k, q_y, y_fn); };
-  ReadyRows(t.c, t.beta_lo, t.beta_hi, fill_c);
+  ReadyC(t, t.beta_lo, t.beta_hi);
+}
+
+TfLiteStatus RunOutput(TfLiteContext* context, const Chain& c, int chain,
+                       int8_t* y_out) {
+  const OutputOps ops(context, c);
+  const int8_t* const gamma = ops.gamma;
+  const int8_t* const beta = ops.beta;
+  const int8_t* rs = Eval(context, g_entries[c.entry[kMulGamma]].in0)->data.int8;
+  const int8_t* x = Eval(context, g_entries[c.entry[kMulX]].in0)->data.int8;
+  const int8_t* m = Eval(context, g_entries[c.entry[kMulM]].in0)->data.int8;
+  const int depth = c.depth;
+  if (chain >= kMaxTableChains) {
+    for (int r = 0; r < c.rows; ++r) {
+      const int8_t* row = x + r * depth;
+      int8_t* out = y_out + r * depth;
+      const int32_t rs_r = rs[r], m_r = m[r];
+      for (int j = 0; j < depth; ++j) {
+        const int8_t s = MulS(rs_r, gamma[j], ops.q_s);
+        const int8_t a = MulS(row[j], s, ops.q_a);
+        const int8_t b = MulS(m_r, s, ops.q_b);
+        const int8_t cc = AddSubS<-1>(beta[j], b, ops.q_c);
+        out[j] = AddSubS<+1>(a, cc, ops.q_y);
+      }
+    }
+    return kTfLiteOk;
+  }
+  // Same five ops, each through its table (see ChainTables).
+  ChainTables& t = g_tables[chain];
+  ops.ReadyConstantTables(t);
   // The unused columns of the last word get valid values too.
   const int words = (depth + 3) / 4;
   std::memset(&g_gamma_w[words - 1], gamma[0], 4);
@@ -1056,12 +1105,12 @@ TfLiteStatus RunOutput(TfLiteContext* context, const Chain& c, int chain,
       const int32_t m_r = static_cast<int32_t>(key & 0xff) - 128;
       // Pass 1a: s per column, and the row of a it selects.
       if ((key ^ last_key) >> 8) {
-        const int8_t* const s_row = Row(t.s, rs_r, s_fn) + 128;
+        const int8_t* const s_row = ops.RowS(t, rs_r) + 128;
         // Every table row is monotonic, so the ends of the input range give
         // the ends of the output range.
         s_lo = std::min(s_row[t.gamma_lo], s_row[t.gamma_hi]);
         s_hi = std::max(s_row[t.gamma_lo], s_row[t.gamma_hi]);
-        ReadyRows(t.a, s_lo, s_hi, fill_a);
+        ops.ReadyA(t, s_lo, s_hi);
         const auto* const su = reinterpret_cast<const uint8_t*>(s_row - 128);
         for (int k = 0; k < words; ++k) {
           const uint32_t g = g_gamma_w[k];
@@ -1076,11 +1125,11 @@ TfLiteStatus RunOutput(TfLiteContext* context, const Chain& c, int chain,
       }
       last_key = key;
       // Pass 1b: c per column, and the row of y it selects.
-      const int8_t* const b_row = Row(t.b, m_r, b_fn) + 128;
+      const int8_t* const b_row = ops.RowB(t, m_r) + 128;
       const int b_lo = std::min(b_row[s_lo], b_row[s_hi]);
       const int b_hi = std::max(b_row[s_lo], b_row[s_hi]);
-      ReadyRows(t.y, t.c.v[t.beta_lo + 128][b_hi + 128],
-                t.c.v[t.beta_hi + 128][b_lo + 128], fill_y);
+      ops.ReadyY(t, t.c.v[t.beta_lo + 128][b_hi + 128],
+                 t.c.v[t.beta_hi + 128][b_lo + 128]);
       const auto* const bu = reinterpret_cast<const uint8_t*>(b_row - 128);
       for (int k = 0; k < words; ++k) {
         const uint32_t v = g_s_w[k], beta4 = g_beta_w[k];
@@ -1189,6 +1238,46 @@ TfLiteStatus Invoke(Kind kind, TfLiteContext* context, TfLiteNode* node) {
   }
 }
 
+// Fills every table of the chain that ends at entry `last`, and of the ADD
+// that feeds it. They depend only on constants and quantization parameters,
+// all known by now. A chain is numbered here as Resolve will number it; if the
+// numbers ever differed, ClaimTables would clear the set and inference would
+// fill it on first use.
+void PrepareTables(TfLiteContext* context, int last) {
+  for (int i = 0; i < last; ++i) {
+    Chain c;
+    if (g_entries[i].kind != kMean || !MatchChain(context, i, &c) ||
+        c.entry[kAddOut] != last) {
+      continue;
+    }
+    const int chain = g_prepared_chains++;
+    if (chain >= kMaxTableChains) return;
+    const Entry& first = g_entries[c.entry[kMeanX]];
+    ClaimTables(chain, first.node);
+    ChainTables& t = g_tables[chain];
+
+    const Stats stats(context, c, chain);
+    for (int mean = -128; mean < 128; ++mean) {
+      if (!t.sd.ready[mean + 128]) stats.FillSquares(mean);
+    }
+    const auto& rsqrt = *static_cast<const RsqrtOpData*>(
+        g_entries[c.entry[kRsqrtV2]].node->user_data);
+    for (int v = std::max<int>(rsqrt.input_offset, -128); v < 128; ++v) {
+      t.rs[v + 128] = Rsqrt(rsqrt, v);
+      t.rs_ready[v + 128] = true;
+    }
+    const OutputOps ops(context, c);
+    ops.ReadyConstantTables(t);
+    ops.ReadyY(t, -128, 127);
+
+    const int producer = ProducerOf(first.in0);
+    if (producer >= 0 && g_entries[producer].kind == kAdd) {
+      PrepareAddTable(context, g_entries[producer].node);
+    }
+    return;
+  }
+}
+
 TfLiteStatus Prepare(Kind kind, TfLiteContext* context, TfLiteNode* node) {
   const TfLiteStatus status = g_original[kind].prepare(context, node);
   if (status != kTfLiteOk) return status;
@@ -1200,6 +1289,7 @@ TfLiteStatus Prepare(Kind kind, TfLiteContext* context, TfLiteNode* node) {
     g_resolved = false;
     // New plan: op parameters may differ even at the same node addresses.
     for (int i = 0; i < kMaxTableChains; ++i) g_table_owner[i] = nullptr;
+    g_prepared_chains = 0;
   }
   g_cursor = 0;
   g_stats_chain = -1;
@@ -1220,6 +1310,7 @@ TfLiteStatus Prepare(Kind kind, TfLiteContext* context, TfLiteNode* node) {
   e.chain = -1;
   e.role = kNone;
   e.feeds = -1;
+  if (kind == kAdd && g_enabled) PrepareTables(context, g_entry_count - 1);
   return kTfLiteOk;
 }
 

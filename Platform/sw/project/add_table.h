@@ -9,7 +9,8 @@
 //
 // An int8 ADD output byte depends only on the two input bytes and on the
 // node's quantization parameters, so each ADD node gets a table
-// out = T[x][y], filled at the node's first inference from the TFLM formula:
+// out = T[x][y], filled once (by PrepareAddTable, or at the node's first
+// inference) from the TFLM formula:
 //
 //     s1[x] = rescale(x)            (TFLM: scaled_input1_val, exact call)
 //     s2[y] = rescale(y)            (TFLM: scaled_input2_val, exact call)
@@ -25,6 +26,10 @@
 namespace aaml {
 
 TfLiteRegistration WrapTableAdd(const TfLiteRegistration& original);
+
+// Fills the table of an already prepared ADD node now, during Prepare, instead
+// of at its first inference.
+void PrepareAddTable(TfLiteContext* context, TfLiteNode* node);
 
 // The same ADD, also handing out each finished output row of `depth` bytes and
 // its sum while the row is still in the D-cache. Returns false, without having

@@ -716,6 +716,9 @@ TfLiteStatus Prepare(Kind kind, TfLiteContext* context, TfLiteNode* node) {
   }
   g_active_chain = -1;
   g_stage = -1;
+  if (kind == kSoftmax && node->user_data != nullptr) {
+    TableFor(*static_cast<const tflite::SoftmaxParams*>(node->user_data));
+  }
   if (g_entry_count >= kMaxEntries || node->outputs->size != 1 ||
       node->inputs->size < 1 || node->inputs->size > 2) {
     return kTfLiteOk;  // not recorded: never fused

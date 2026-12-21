@@ -169,6 +169,7 @@ struct Op {
   Slot* s;
 };
 
+// Data pointers may still be null when called from Prepare.
 bool Setup(TfLiteContext* context, TfLiteNode* node, Op* op) {
   if (!g_enabled) return false;
   const TfLiteEvalTensor* in1 =
@@ -190,9 +191,9 @@ bool Setup(TfLiteContext* context, TfLiteNode* node, Op* op) {
     return false;
   }
   op->s = Find(node, *static_cast<const tflite::OpDataAdd*>(node->user_data));
-  op->x = tflite::micro::GetTensorData<int8_t>(in1);
-  op->y = tflite::micro::GetTensorData<int8_t>(in2);
-  op->o = tflite::micro::GetTensorData<int8_t>(out);
+  op->x = in1->data.int8;
+  op->y = in2->data.int8;
+  op->o = out->data.int8;
   return op->s != nullptr;
 }
 
@@ -270,6 +271,11 @@ TfLiteRegistration WrapTableAdd(const TfLiteRegistration& original) {
   TfLiteRegistration r = original;
   r.invoke = Invoke;
   return r;
+}
+
+void PrepareAddTable(TfLiteContext* context, TfLiteNode* node) {
+  Op op;
+  Setup(context, node, &op);
 }
 
 bool AddTableByRows(TfLiteContext* context, TfLiteNode* node, int depth,
