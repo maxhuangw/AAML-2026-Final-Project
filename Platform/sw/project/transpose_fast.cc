@@ -2,8 +2,12 @@
 
 #include <cstdint>
 #include <cstring>
+#ifdef CFU_SOFTWARE_DEFINED
+#include <vector>
+#endif
 
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
+#include "transpose_view.h"
 
 namespace aaml {
 namespace {
@@ -13,7 +17,31 @@ bool g_enabled = true;
 
 constexpr int kMaxDims = 6;
 
+// A TRANSPOSE whose output shares the input's buffer (transpose_view.h).
+TfLiteStatus InvokeView(TfLiteContext* context, TfLiteNode* node) {
+  const TfLiteEvalTensor* input = tflite::micro::GetEvalInput(context, node, 0);
+  TfLiteEvalTensor* output = tflite::micro::GetEvalOutput(context, node, 0);
+  output->data.data = input->data.data;  // the planner left it null
+  if (TransposeViewsEnabled()) return kTfLiteOk;
+#ifdef CFU_SOFTWARE_DEFINED
+  // Host comparison: the original kernel, through a separate buffer.
+  std::vector<int8_t> result(input->dims->data[1] * input->dims->data[2] *
+                             input->dims->data[3]);
+  int8_t* const shared = output->data.int8;
+  output->data.int8 = result.data();
+  const TfLiteStatus status = g_original.invoke(context, node);
+  output->data.int8 = shared;
+  std::memcpy(shared, result.data(), result.size());
+  return status;
+#else
+  return kTfLiteError;
+#endif
+}
+
 TfLiteStatus Invoke(TfLiteContext* context, TfLiteNode* node) {
+  if (IsTransposeView(node->inputs->data[0], node->outputs->data[0])) {
+    return InvokeView(context, node);
+  }
   if (!g_enabled) return g_original.invoke(context, node);
   const TfLiteEvalTensor* input = tflite::micro::GetEvalInput(context, node, 0);
   const TfLiteEvalTensor* perm_t = tflite::micro::GetEvalInput(context, node, 1);

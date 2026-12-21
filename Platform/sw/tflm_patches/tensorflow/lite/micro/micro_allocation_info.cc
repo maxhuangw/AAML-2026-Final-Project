@@ -13,6 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include "transpose_view.h"
 #include "tensorflow/lite/micro/micro_allocation_info.h"
 
 #include <algorithm>
@@ -327,11 +328,17 @@ TfLiteStatus AllocationInfoBuilder::MarkAllocationLifetimes(
   // (its data pointer stays null, and the RESHAPE kernel points it at the
   // input); the input instead stays allocated for as long as either is used.
   // Walking backwards folds a chain of RESHAPEs into its first input.
+  // A TRANSPOSE between attention heads and BATCH_MATMUL shares its buffer in
+  // the same way (project/transpose_view.h).
   if (model_->subgraphs()->size() == 1) {
+    aaml::ClearTransposeViews();
     for (int i = static_cast<int>(operators_size) - 1; i >= 0; --i) {
       const auto* op = subgraph->operators()->Get(i);
-      if (model_->operator_codes()->Get(op->opcode_index())->builtin_code() !=
-          BuiltinOperator_RESHAPE) {
+      const bool is_view =
+          aaml::HasRoomForTransposeView() && aaml::TransposeCanBeView(model_, i);
+      if (!is_view &&
+          model_->operator_codes()->Get(op->opcode_index())->builtin_code() !=
+              BuiltinOperator_RESHAPE) {
         continue;
       }
       const int in_index = op->inputs()->Get(0);
@@ -350,6 +357,7 @@ TfLiteStatus AllocationInfoBuilder::MarkAllocationLifetimes(
           out->offline_offset != kOnlinePlannedBuffer) {
         continue;
       }
+      if (is_view) aaml::AddTransposeView(model_, i);
       in->last_used = std::max(in->last_used, out->last_used);
       out->needs_allocating = false;
     }

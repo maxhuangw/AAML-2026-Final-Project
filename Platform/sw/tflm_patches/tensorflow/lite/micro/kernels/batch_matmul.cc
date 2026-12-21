@@ -27,6 +27,7 @@ limitations under the License.
 #include "tensorflow/lite/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/micro_log.h"
+#include "transpose_view.h"
 
 namespace tflite {
 namespace {
@@ -450,6 +451,54 @@ bool TryBatchMatMulWithPackedRhs(const OpData& data,
   return true;
 }
 
+// PROJECT PATCH: a product whose operands or output hold the interleaved
+// attention layout [tokens, heads, depth] (project/transpose_view.h). The
+// planner has checked the shapes: rank 4, one batch, equal head counts.
+void EvalInterleaved(const OpData& data, const TfLiteEvalTensor& lhs,
+                     bool lhs_interleaved, const TfLiteEvalTensor& rhs,
+                     bool rhs_interleaved, bool adj_y,
+                     TfLiteEvalTensor* output, bool output_interleaved) {
+  const FullyConnectedParams params = MakeInt8Params(data);
+  const int heads = lhs.dims->data[1];
+  const int m = lhs.dims->data[2], k = lhs.dims->data[3];
+  const int rhs_rows = rhs.dims->data[2], rhs_cols = rhs.dims->data[3];
+  const int n = adj_y ? rhs_rows : rhs_cols;
+  const aaml::GemmStrides strides = {lhs_interleaved ? heads * k : k,
+                                     rhs_interleaved ? heads * rhs_cols : rhs_cols,
+                                     output_interleaved ? heads * n : n};
+  const int a_step = lhs_interleaved ? k : m * k;
+  const int b_step = rhs_interleaved ? rhs_cols : rhs_rows * rhs_cols;
+  const int c_step = output_interleaved ? n : m * n;
+  for (int h = 0; h < heads; ++h) {
+    const int8_t* a = lhs.data.int8 + h * a_step;
+    const int8_t* b = rhs.data.int8 + h * b_step;
+    int8_t* c = output->data.int8 + h * c_step;
+    if (aaml::NpuGemmInt8Strided(a, b, nullptr, m, n, k, strides, params, c,
+                                 true,
+                                 adj_y ? aaml::GemmRhsLayout::kRowsOfK
+                                       : aaml::GemmRhsLayout::kRowsOfN)) {
+      continue;
+    }
+    // As the reference: reference_ops::BatchMatMul<int8_t, int32_t>.
+    for (int i = 0; i < m; ++i) {
+      for (int j = 0; j < n; ++j) {
+        int32_t acc = 0;
+        for (int d = 0; d < k; ++d) {
+          const int32_t bv = adj_y ? b[j * strides.b + d] : b[d * strides.b + j];
+          acc += (a[i * strides.a + d] + params.input_offset) *
+                 (bv + params.weights_offset);
+        }
+        acc = MultiplyByQuantizedMultiplier(acc, params.output_multiplier,
+                                            params.output_shift) +
+              params.output_offset;
+        acc = std::max(acc, params.quantized_activation_min);
+        acc = std::min(acc, params.quantized_activation_max);
+        c[i * strides.c + j] = static_cast<int8_t>(acc);
+      }
+    }
+  }
+}
+
 TfLiteStatus EvalInt8(TfLiteContext* context, const OpData& data,
                       const RuntimeShape& lhs_shape,
                       const TfLiteEvalTensor& lhs,
@@ -521,6 +570,17 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
 
   bool adj_y = op_context.params->adj_y;
   bool adj_x = op_context.params->adj_x;
+
+  const bool lhs_interleaved = aaml::OperandIsInterleaved(node->inputs->data[0]);
+  const bool rhs_interleaved = aaml::OperandIsInterleaved(node->inputs->data[1]);
+  const bool output_interleaved =
+      aaml::OutputIsInterleaved(node->outputs->data[0]);
+  if (lhs_interleaved || rhs_interleaved || output_interleaved) {
+    TF_LITE_ENSURE(context, op_data->quantization != nullptr && !adj_x);
+    EvalInterleaved(*op_data, *lhs, lhs_interleaved, *rhs, rhs_interleaved,
+                    adj_y, output, output_interleaved);
+    return kTfLiteOk;
+  }
 
   if (lhs->type == kTfLiteInt8 && rhs->type == kTfLiteInt8 &&
       output->type == kTfLiteInt8 && !adj_x && !adj_y &&

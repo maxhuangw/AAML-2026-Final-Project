@@ -32,6 +32,7 @@
 #include "tensorflow/lite/schema/schema_generated.h"
 #include "tflm_ops.h"
 #include "transpose_fast.h"
+#include "transpose_view.h"
 
 namespace {
 
@@ -62,6 +63,7 @@ bool Invoke(tflite::MicroInterpreter* interp, bool fused, Run* run) {
   aaml::SetAttentionFusionEnabled(fused);
   aaml::SetAddTableEnabled(fused);
   aaml::SetTransposeFastEnabled(fused);
+  aaml::SetTransposeViewsEnabled(fused);
   aaml::SetSoftmaxTrace(TraceSoftmax);
   g_ln.clear();
   g_sm.clear();
@@ -132,6 +134,7 @@ int main(int argc, char** argv) {
     puts("AllocateTensors failed");
     return 1;
   }
+  printf("transposes planned as views: %d\n", aaml::TransposeViewCount());
   aaml::SetLayerNormTrace(TraceLayerNorm);
   TfLiteTensor* in0 = interp.input(0);
   TfLiteTensor* in1 = interp.input(1);

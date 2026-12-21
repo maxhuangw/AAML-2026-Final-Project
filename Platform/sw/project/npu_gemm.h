@@ -21,6 +21,18 @@ bool NpuGemmInt8(const int8_t* a, const int8_t* b, const int32_t* bias,
                  bool requantize_on_npu = true,
                  GemmRhsLayout rhs_layout = GemmRhsLayout::kRowsOfK);
 
+// Bytes from one row to the next. b counts rows as laid out by rhs_layout.
+struct GemmStrides {
+  int a, b, c;
+};
+
+// NpuGemmInt8 for matrices whose rows are apart, e.g. one attention head
+// inside [tokens, heads, depth]. Bytes of C between rows are not touched.
+bool NpuGemmInt8Strided(const int8_t* a, const int8_t* b, const int32_t* bias,
+                        int m, int n, int k, const GemmStrides& strides,
+                        const tflite::FullyConnectedParams& params, int8_t* c,
+                        bool requantize_on_npu, GemmRhsLayout rhs_layout);
+
 // table[i][j] = clamp(requant((i - 128 + row_offset) * (j - 128 + col_offset))
 // + output_offset, act_min, act_max): the int8 MUL of every pair of bytes.
 // The table must be 4-byte aligned. A false result leaves it undefined.

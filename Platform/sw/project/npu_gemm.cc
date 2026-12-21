@@ -66,11 +66,12 @@ void CopyBytes(int8_t* dst, const int8_t* src, int bytes) {
   for (int i = done; i < bytes; ++i) dst[i] = src[i];
 }
 
-void PackRows(const int8_t* src, int rows, int k, int stride, int8_t* dst) {
+void PackRows(const int8_t* src, int rows, int k, int src_stride, int stride,
+              int8_t* dst) {
   for (int row = 0; row < rows; ++row) {
     CopyBytes(dst, src, k);
     memset(dst + k, 0, stride - k);
-    src += k;
+    src += src_stride;
     dst += stride;
   }
 }
@@ -98,30 +99,29 @@ void PackTransposedRows(const int8_t* src, int cols, int k, int src_stride,
   if (((reinterpret_cast<uintptr_t>(src) | src_stride | dst_stride) & 3u) ==
           0 &&
       dst_stride == ((k + 3) & ~3)) {
-    for (; col + 4 <= cols; col += 4) {
-      int8_t* out = dst + static_cast<size_t>(col) * dst_stride;
-      Word* o0 = reinterpret_cast<Word*>(out);
-      Word* o1 = reinterpret_cast<Word*>(out + dst_stride);
-      Word* o2 = reinterpret_cast<Word*>(out + 2 * dst_stride);
-      Word* o3 = reinterpret_cast<Word*>(out + 3 * dst_stride);
-      const int8_t* in = src + col;
-      int depth = 0;
-      for (; depth + 4 <= k; depth += 4) {
-        Transpose4x4(*reinterpret_cast<const Word*>(in),
-                     *reinterpret_cast<const Word*>(in + src_stride),
-                     *reinterpret_cast<const Word*>(in + 2 * src_stride),
-                     *reinterpret_cast<const Word*>(in + 3 * src_stride),
-                     o0++, o1++, o2++, o3++);
-        in += 4 * src_stride;
-      }
-      if (depth < k) {
-        const int left = k - depth;
-        const uint32_t w0 = *reinterpret_cast<const Word*>(in);
+    // Depth on the outside: four source rows at a time stay in the D-cache
+    // even when src_stride is large (rows 512 apart share few cache sets).
+    for (int depth = 0; depth < k; depth += 4) {
+      const int8_t* in0 = src + static_cast<size_t>(depth) * src_stride;
+      const int8_t* in1 = in0 + src_stride;
+      const int8_t* in2 = in1 + src_stride;
+      const int8_t* in3 = in2 + src_stride;
+      const int left = k - depth;
+      int8_t* out = dst + depth;
+      for (col = 0; col + 4 <= cols; col += 4) {
+        const uint32_t w0 = *reinterpret_cast<const Word*>(in0 + col);
         const uint32_t w1 =
-            left > 1 ? *reinterpret_cast<const Word*>(in + src_stride) : 0;
+            left > 1 ? *reinterpret_cast<const Word*>(in1 + col) : 0;
         const uint32_t w2 =
-            left > 2 ? *reinterpret_cast<const Word*>(in + 2 * src_stride) : 0;
-        Transpose4x4(w0, w1, w2, 0, o0, o1, o2, o3);
+            left > 2 ? *reinterpret_cast<const Word*>(in2 + col) : 0;
+        const uint32_t w3 =
+            left > 3 ? *reinterpret_cast<const Word*>(in3 + col) : 0;
+        Word* o0 = reinterpret_cast<Word*>(out);
+        Word* o1 = reinterpret_cast<Word*>(out + dst_stride);
+        Word* o2 = reinterpret_cast<Word*>(out + 2 * dst_stride);
+        Word* o3 = reinterpret_cast<Word*>(out + 3 * dst_stride);
+        Transpose4x4(w0, w1, w2, w3, o0, o1, o2, o3);
+        out += 4 * dst_stride;
       }
     }
     dst += static_cast<size_t>(col) * dst_stride;
@@ -157,8 +157,7 @@ void CleanDataCache() {}
 bool RunTile(const int8_t* a, const int8_t* b, int m, int n, int k, int lda,
              int ldb, int a_offset, int b_offset, void* c, int ldc,
              const NpuQuantEntry* quant, uint32_t quant_word) {
-  const size_t output_bytes = (m - 1) * ldc +
-                              (quant ? n : n * sizeof(int32_t));
+  const int row_bytes = quant ? n : n * static_cast<int>(sizeof(int32_t));
   if (cfu_raw_op(NPU_SET_SHAPE, NPU_FUNCT7, m, (n << 16) | k) != NPU_OK ||
       cfu_raw_op(NPU_SET_MATRIX, NPU_FUNCT7_A, a, lda) != NPU_OK ||
       cfu_raw_op(NPU_SET_MATRIX, NPU_FUNCT7_B, b, ldb) != NPU_OK ||
@@ -181,7 +180,14 @@ bool RunTile(const int8_t* a, const int8_t* b, int m, int n, int k, int lda,
   do {
     status = cfu_raw_op(NPU_STATE, NPU_FUNCT7_WAIT, NPU_WAIT_POLL, 0);
   } while (status & NPU_POLL_BUSY);
-  InvalidateOutput(c, output_bytes);
+  if (ldc >= row_bytes + 2 * kCacheLine) {
+    // Rows far apart: skip the lines between them.
+    for (int row = 0; row < m; ++row) {
+      InvalidateOutput(static_cast<const int8_t*>(c) + row * ldc, row_bytes);
+    }
+  } else {
+    InvalidateOutput(c, (m - 1) * ldc + row_bytes);
+  }
   return status == NPU_OK;
 }
 
@@ -225,6 +231,16 @@ bool NpuGemmInt8(const int8_t* a, const int8_t* b, const int32_t* bias,
                  int m, int n, int k,
                  const tflite::FullyConnectedParams& params, int8_t* c,
                  bool requantize_on_npu, GemmRhsLayout rhs_layout) {
+  const GemmStrides strides = {
+      k, rhs_layout == GemmRhsLayout::kRowsOfN ? n : k, n};
+  return NpuGemmInt8Strided(a, b, bias, m, n, k, strides, params, c,
+                            requantize_on_npu, rhs_layout);
+}
+
+bool NpuGemmInt8Strided(const int8_t* a, const int8_t* b, const int32_t* bias,
+                        int m, int n, int k, const GemmStrides& strides,
+                        const tflite::FullyConnectedParams& params, int8_t* c,
+                        bool requantize_on_npu, GemmRhsLayout rhs_layout) {
   if (m <= 0 || n <= 0 || k <= 0 || k > static_cast<int>(NPU_MAX_K)) {
     return false;
   }
@@ -251,37 +267,37 @@ bool NpuGemmInt8(const int8_t* a, const int8_t* b, const int32_t* bias,
   }
 
   const int packed_stride = (k + 3) & ~3;
-  const bool pack_a = NeedsPacking(a, k);
+  const bool pack_a = NeedsPacking(a, strides.a);
   const bool transpose_b = rhs_layout == GemmRhsLayout::kRowsOfN;
-  const bool pack_b = transpose_b || NeedsPacking(b, k);
-  const int lda = pack_a ? packed_stride : k;
-  const int ldb = pack_b ? packed_stride : k;
+  const bool pack_b = transpose_b || NeedsPacking(b, strides.b);
+  const int lda = pack_a ? packed_stride : strides.a;
+  const int ldb = pack_b ? packed_stride : strides.b;
   const int max_n = pack_b ? kPackedBRows : static_cast<int>(NPU_MAX_N);
 
   for (int row = 0; row < m;) {
     const int rows = std::min(m - row, static_cast<int>(NPU_MAX_M));
-    const int8_t* a_tile = a + static_cast<size_t>(row) * k;
+    const int8_t* a_tile = a + static_cast<size_t>(row) * strides.a;
     if (pack_a) {
-      PackRows(a_tile, rows, k, lda, packed_a);
+      PackRows(a_tile, rows, k, strides.a, lda, packed_a);
       a_tile = packed_a;
     }
     for (int col = 0; col < n;) {
       const int cols = std::min(n - col, max_n);
-      const int8_t* b_tile = b + static_cast<size_t>(col) * k;
+      const int8_t* b_tile = b + static_cast<size_t>(col) * strides.b;
       if (transpose_b) {
-        PackTransposedRows(b + col, cols, k, n, ldb, packed_b);
+        PackTransposedRows(b + col, cols, k, strides.b, ldb, packed_b);
         b_tile = packed_b;
       } else if (pack_b) {
-        PackRows(b_tile, cols, k, ldb, packed_b);
+        PackRows(b_tile, cols, k, strides.b, ldb, packed_b);
         b_tile = packed_b;
       }
-      int8_t* output_tile = c + static_cast<size_t>(row) * n + col;
+      int8_t* output_tile = c + static_cast<size_t>(row) * strides.c + col;
       const bool direct_output =
-          use_requant && cols == n && !NeedsPacking(output_tile, n);
+          use_requant && cols == n && !NeedsPacking(output_tile, strides.c);
       int ldc = cols * sizeof(int32_t);
       void* npu_output = accumulators;
       if (use_requant) {
-        ldc = direct_output ? n : ((cols + 3) & ~3);
+        ldc = direct_output ? strides.c : ((cols + 3) & ~3);
         npu_output = direct_output ? output_tile : packed_c;
       }
       const NpuQuantEntry* quant = use_requant ? quant_table + (bias ? col : 0)
@@ -294,7 +310,7 @@ bool NpuGemmInt8(const int8_t* a, const int8_t* b, const int32_t* bias,
 
       if (!direct_output) {
         for (int i = 0; i < rows; ++i) {
-          int8_t* output = output_tile + static_cast<size_t>(i) * n;
+          int8_t* output = output_tile + static_cast<size_t>(i) * strides.c;
           if (use_requant) {
             CopyBytes(output, packed_c + i * ldc, cols);
             continue;
