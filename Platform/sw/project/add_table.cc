@@ -75,15 +75,40 @@ struct Slot {
   int32_t output_offset;
   int32_t lo, hi;  // output range after clamp
   int32_t s1[256], s2[256];
-  // thr[v + 128]: smallest raw_sum whose output is >= v (v > lo).
-  int64_t thr[257];
-  bool ready[256];
+  // thr[v + 128]: smallest raw_sum whose output is >= v, for v in (lo, hi].
+  // INT32_MIN for lo and INT32_MAX for hi + 1, so a search stops there.
+  int32_t thr[257];
   int8_t t[256][256];
 };
+
+typedef uint32_t __attribute__((__may_alias__)) Word;
 
 constexpr int kMaxSlots = 48;
 Slot g_slots[kMaxSlots];
 int g_used;
+
+// The output moves from its previous value to the one whose thresholds enclose
+// the sum: right for any order of s2, and fast because s2 rises steadily.
+__attribute__((noinline)) void FillRow(Slot* s, int i) {
+  const int32_t a = s->s1[i];
+  const int32_t* next = &s->thr[s->lo + 1 + 128];  // threshold of v + 1
+  int32_t v = s->lo, below = next[-1], above = next[0];
+  int8_t* t = s->t[i];
+  for (const int32_t *p = s->s2, *end = p + 256; p != end; ++p) {
+    const int32_t sum = a + *p;
+    while (sum >= above) {
+      ++v;
+      below = above;
+      above = *++next;
+    }
+    while (__builtin_expect(sum < below, 0)) {
+      --v;
+      above = below;
+      below = *(--next - 1);
+    }
+    *t++ = static_cast<int8_t>(v);
+  }
+}
 
 void Build(Slot* s, const tflite::OpDataAdd& d) {
   const tflite::ArithmeticParams p = MakeParams(d);
@@ -117,9 +142,11 @@ void Build(Slot* s, const tflite::OpDataAdd& d) {
         a = m + 1;
       }
     }
-    s->thr[v + 128] = a;
+    s->thr[v + 128] = static_cast<int32_t>(std::min<int64_t>(a, INT32_MAX));
   }
-  memset(s->ready, 0, sizeof(s->ready));
+  s->thr[s->lo + 128] = INT32_MIN;
+  s->thr[s->hi + 1 + 128] = INT32_MAX;
+  for (int i = 0; i < 256; ++i) FillRow(s, i);
 }
 
 Slot* Find(const void* owner, const tflite::OpDataAdd& d) {
@@ -135,31 +162,6 @@ Slot* Find(const void* owner, const tflite::OpDataAdd& d) {
   s->owner = owner;
   Build(s, d);
   return s;
-}
-
-// Output for raw_sum, moving *v from its previous value. Correct for any
-// starting *v in [lo, hi]; fast when consecutive sums are close.
-inline int32_t Step(const Slot& s, int64_t sum, int32_t* v) {
-  int32_t w = *v;
-  while (w > s.lo && sum < s.thr[w + 128]) --w;
-  while (w < s.hi && sum >= s.thr[w + 1 + 128]) ++w;
-  *v = w;
-  return w;
-}
-
-__attribute__((noinline)) void FillRow(Slot& s, int i) {
-  const int64_t a = s.s1[i];
-  int32_t v = s.lo;
-  for (int j = 0; j < 256; ++j) {
-    s.t[i][j] = static_cast<int8_t>(Step(s, a + s.s2[j], &v));
-  }
-  s.ready[i] = true;
-}
-
-const int8_t* Row(Slot& s, int8_t x) {
-  const int i = x + 128;
-  if (!s.ready[i]) FillRow(s, i);
-  return s.t[i];
 }
 
 // Element count of the shape with leading 1s dropped, if those dims are a
@@ -205,27 +207,33 @@ TfLiteStatus Invoke(TfLiteContext* context, TfLiteNode* node) {
   const int8_t* y = tflite::micro::GetTensorData<int8_t>(in2);
   int8_t* o = tflite::micro::GetTensorData<int8_t>(out);
   if (n1 == n && n2 == n) {
-    // t and ready indexed from -128 so each element is one address add.
-    const int8_t* t = &s->t[128][128];
-    const bool* ready = &s->ready[128];
-    auto one = [&](int k) __attribute__((always_inline)) {
-      const int xi = x[k];
-      if (__builtin_expect(!ready[xi], 0)) FillRow(*s, xi + 128);
-      o[k] = t[xi * 256 + y[k]];
-    };
-    int8_t* const end4 = o + (n & ~3);
-    for (; o != end4; o += 4, x += 4, y += 4) {
-      one(0);
-      one(1);
-      one(2);
-      one(3);
+    const int8_t* const t = &s->t[0][0];
+    int k = 0;
+    if (((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(y) |
+          reinterpret_cast<uintptr_t>(o)) & 3u) == 0) {
+      // Four elements per step (little-endian). The table index is
+      // (x + 128) << 8 | (y + 128); flipping each byte's top bit adds 128,
+      // and each of p02, p13 holds two indices.
+      constexpr uint32_t kEven = 0x00ff00ffu, kFlip = 0x80808080u;
+      const auto* tu = reinterpret_cast<const uint8_t*>(t);
+      const Word* xw = reinterpret_cast<const Word*>(x);
+      const Word* yw = reinterpret_cast<const Word*>(y);
+      Word* ow = reinterpret_cast<Word*>(o);
+      for (; k + 4 <= n; k += 4) {
+        const uint32_t a = *xw++ ^ kFlip, b = *yw++ ^ kFlip;
+        const uint32_t p02 = ((a & kEven) << 8) | (b & kEven);
+        const uint32_t p13 = (a & ~kEven) | ((b >> 8) & kEven);
+        const uint32_t v0 = tu[p02 & 0xffffu], v1 = tu[p13 & 0xffffu];
+        const uint32_t v2 = tu[p02 >> 16], v3 = tu[p13 >> 16];
+        *ow++ = v0 | (v1 << 8) | (v2 << 16) | (v3 << 24);
+      }
     }
-    for (int k = 0; k < (n & 3); ++k) one(k);
+    for (; k < n; ++k) o[k] = t[(x[k] + 128) * 256 + y[k] + 128];
     return kTfLiteOk;
   }
   int j1 = 0, j2 = 0;
   for (int i = 0; i < n; ++i) {
-    o[i] = Row(*s, x[j1])[y[j2] + 128];
+    o[i] = s->t[x[j1] + 128][y[j2] + 128];
     if (++j1 == n1) j1 = 0;
     if (++j2 == n2) j2 = 0;
   }
@@ -264,7 +272,7 @@ long AddTableExhaustiveCheck() {
     d.output_offset = s.output_offset;
     const tflite::ArithmeticParams p = MakeParams(d);
     for (int a = -128; a < 128; ++a) {
-      const int8_t* row = Row(s, static_cast<int8_t>(a));
+      const int8_t* row = s.t[a + 128];
       for (int b = -128; b < 128; ++b) {
         const int8_t want = tflite::reference_integer_ops::AddFunc(
             static_cast<int8_t>(a), static_cast<int8_t>(b), p);

@@ -198,25 +198,17 @@ __attribute__((noinline)) int32_t RowEntry(const ExpTable& t, int k,
   return e;
 }
 
-// row_in(r) returns row r of the softmax input; it is called once per row,
-// before row r of out is written.
+// row_in(r, &max) returns row r of the softmax input and its largest value;
+// it is called once per row, before row r of out is written.
 template <typename RowIn>
 void SoftmaxRowsT(const ExpTable& t, RowIn row_in, int8_t* out, int rows,
                   int depth) {
   const int depth4 = depth & ~3;
   for (int r = 0; r < rows; ++r) {
-    const int8_t* x = row_in(r);
+    int max_in_row;
+    const int8_t* x = row_in(r, &max_in_row);
     int8_t* y = out + r * depth;
-    int m0 = -128, m1 = -128, m2 = -128, m3 = -128;
     int c = 0;
-    for (; c < depth4; c += 4) {
-      m0 = std::max<int>(m0, x[c]);
-      m1 = std::max<int>(m1, x[c + 1]);
-      m2 = std::max<int>(m2, x[c + 2]);
-      m3 = std::max<int>(m3, x[c + 3]);
-    }
-    for (; c < depth; ++c) m0 = std::max<int>(m0, x[c]);
-    const int max_in_row = std::max(std::max(m0, m1), std::max(m2, m3));
     const int base = 255 - max_in_row;  // table index = x + base
 
     // FixedPointAccum raw; the reference adds without saturation (the
@@ -264,8 +256,14 @@ void SoftmaxRowsT(const ExpTable& t, RowIn row_in, int8_t* out, int rows,
 
 void SoftmaxRows(const ExpTable& t, const int8_t* in, int8_t* out, int rows,
                  int depth) {
-  SoftmaxRowsT(t, [in, depth](int r) { return in + r * depth; }, out, rows,
-               depth);
+  const auto row_in = [in, depth](int r, int* max) {
+    const int8_t* x = in + r * depth;
+    int m = -128;
+    for (int c = 0; c < depth; ++c) m = std::max<int>(m, x[c]);
+    *max = m;
+    return x;
+  };
+  SoftmaxRowsT(t, row_in, out, rows, depth);
 }
 
 // The exp table, rows and depth for a softmax node this file handles, or
@@ -415,20 +413,41 @@ int g_scores_n = 0, g_scores_depth = 0;
 bool g_scores_pending = false;
 int8_t g_score_row[kMaxDepth];
 
-// Row r of t3: the scores row through each column's table.
-inline const int8_t* ScoreRow(int r) {
+// Row r of t3: the scores row through each column's table. Also returns the
+// row's largest value, which the softmax needs first.
+inline const int8_t* ScoreRow(int r, int* max) {
   const int depth = g_scores_depth;
-  const int8_t* srow = g_scores + r * depth;
-  for (int col = 0; col < depth; ++col) {
-    g_score_row[col] = g_col_lut[col][srow[col]];
+  const int8_t* in = g_scores + r * depth;
+  const int8_t* const* lut = g_col_lut;
+  int8_t* t3 = g_score_row;
+  int8_t* const end = g_score_row + depth;
+  int m = -128;
+  for (; t3 + 4 <= end; t3 += 4, in += 4, lut += 4) {
+    const int v0 = lut[0][in[0]], v1 = lut[1][in[1]];
+    const int v2 = lut[2][in[2]], v3 = lut[3][in[3]];
+    t3[0] = static_cast<int8_t>(v0);
+    t3[1] = static_cast<int8_t>(v1);
+    t3[2] = static_cast<int8_t>(v2);
+    t3[3] = static_cast<int8_t>(v3);
+    if (__builtin_expect(v0 > m, 0)) m = v0;
+    if (__builtin_expect(v1 > m, 0)) m = v1;
+    if (__builtin_expect(v2 > m, 0)) m = v2;
+    if (__builtin_expect(v3 > m, 0)) m = v3;
   }
+  for (; t3 != end; ++t3) {
+    const int v = (*lut++)[*in++];
+    *t3 = static_cast<int8_t>(v);
+    m = std::max(m, v);
+  }
+  *max = m;
   return g_score_row;
 }
 
 // t3 written out in full, for the paths that need it as a buffer.
 void MaterializeScores() {
+  int max;
   for (int r = 0; r * g_scores_depth < g_scores_n; ++r) {
-    std::memcpy(g_t3 + r * g_scores_depth, ScoreRow(r), g_scores_depth);
+    std::memcpy(g_t3 + r * g_scores_depth, ScoreRow(r, &max), g_scores_depth);
   }
   g_scores_pending = false;
 }
@@ -533,7 +552,7 @@ TfLiteStatus Invoke(Kind kind, TfLiteContext* context, TfLiteNode* node) {
         if (t != nullptr && safe && depth == g_scores_depth &&
             rows * depth == n) {
           g_scores_pending = false;
-          SoftmaxRowsT(*t, [](int r) { return ScoreRow(r); }, out, rows, depth);
+          SoftmaxRowsT(*t, [](int r, int* max) { return ScoreRow(r, max); }, out, rows, depth);
           TraceSoftmax(context, node);
           return kTfLiteOk;
         }

@@ -7,7 +7,7 @@
 //
 // An int8 ADD output byte depends only on the two input bytes and on the
 // node's quantization parameters, so each ADD node gets a table
-// out = T[x][y]. Rows are built on first use, from the TFLM formula:
+// out = T[x][y], filled at the node's first inference from the TFLM formula:
 //
 //     s1[x] = rescale(x)            (TFLM: scaled_input1_val, exact call)
 //     s2[y] = rescale(y)            (TFLM: scaled_input2_val, exact call)
@@ -15,8 +15,8 @@
 //
 // g is non-decreasing in its argument (every rounding step is), so it is
 // described by the smallest argument that reaches each output value; those
-// 255 thresholds are found once per node with the exact TFLM g. A row is
-// then filled with compares instead of 256 fixed-point rescales.
+// 255 thresholds are found once per node with the exact TFLM g. The table is
+// then filled with compares instead of 65536 fixed-point rescales.
 //
 // Same-shape inputs and "one input repeats over the leading dimensions" are
 // table driven; anything else, and int16, runs the original kernel.
@@ -27,8 +27,8 @@ TfLiteRegistration WrapTableAdd(const TfLiteRegistration& original);
 // Host test hooks. Disabled: the original kernel runs.
 void SetAddTableEnabled(bool enabled);
 int AddTableNodeCount();
-// Fills every row of every table in use and compares all 65536 entries with
-// the TFLM per-element ADD. Returns the number of entries that differ.
+// Compares all 65536 entries of every table in use with the TFLM per-element
+// ADD. Returns the number of entries that differ.
 long AddTableExhaustiveCheck();
 
 }  // namespace aaml

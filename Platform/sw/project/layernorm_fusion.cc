@@ -87,10 +87,16 @@ int8_t g_v2[kMaxRows];
 uint32_t g_row_order[kMaxRows];
 int8_t g_y[kMaxElements];  // output, when it cannot be written in place
 bool g_deferred = false;   // the running chain computes at kAddOut
-// Per-column s and c of the row being normalized (RunOutput).
-// Stored as the byte offset of that table row, (value + 128) * 256.
-uint16_t g_col_s[kMaxElements];
-uint16_t g_col_c[kMaxElements];
+// Per-column state of the row being normalized (RunOutput). Table rows are
+// kept as byte offsets, (value + 128) * 256: 2 bytes a column, not a 4-byte
+// pointer, so the state takes less of the D-cache.
+int8_t g_col_s[kMaxElements];  // s
+struct ColRows {
+  uint16_t a;  // row of the a table for s
+  uint16_t y;  // row of the y table for c
+};
+ColRows g_col[kMaxElements];
+uint16_t g_col_c_row[kMaxElements];  // row of the c table for beta
 
 const TfLiteEvalTensor* Eval(TfLiteContext* context, int index) {
   return context->GetEvalTensor(context, index);
@@ -814,10 +820,16 @@ TfLiteStatus RunOutput(TfLiteContext* context, const Chain& c, int chain,
     if (!t.c.ready[beta[j] + 128]) {
       FillRowAddQ<kSubKeyFirst>(t.c, beta[j], q_c, c_fn);
     }
+    g_col_c_row[j] = static_cast<uint16_t>((beta[j] + 128) << 8);
   }
+  // Entry [row 0][input 0] of each table.
+  const int8_t* const av = &t.a.v[0][128];
+  const int8_t* const yv = &t.y.v[0][128];
+  const int8_t* const cv = &t.c.v[0][128];
   // Pass 1 depends only on the row's (rs, m). On the model about two thirds
   // of the rows repeat an earlier pair, so visit rows sorted by that pair
-  // and redo pass 1 only when it changes. Rows are independent outputs.
+  // and redo pass 1 only when it changes; s depends on rs alone, so its part
+  // is redone only when rs changes. Rows are independent outputs.
   const int rows = c.rows;
   for (int i = 0; i < rows; ++i) {
     const uint16_t key = static_cast<uint16_t>(((rs[i] + 128) << 8) | (m[i] + 128));
@@ -830,42 +842,45 @@ TfLiteStatus RunOutput(TfLiteContext* context, const Chain& c, int chain,
     const uint32_t key = g_row_order[i] >> 16;
     const int8_t* row = x + r * depth;
     int8_t* out = y_out + r * depth;
-    if (key == last_key) goto pass2;
-    last_key = key;
-    {
-    const int32_t rs_r = static_cast<int32_t>(key >> 8) - 128;
-    const int32_t m_r = static_cast<int32_t>(key & 0xff) - 128;
-    const int8_t* s_row = Row(t.s, rs_r, s_fn) + 128;  // s = s_row[gamma]
-    const int8_t* b_row = Row(t.b, m_r, b_fn) + 128;   // b = b_row[s]
-    // Pass 1: s and c per column (they do not depend on x), and the rows of
-    // a and y those values select.
-    for (int j = 0; j < depth; ++j) {
-      const int8_t s = s_row[gamma[j]];
-      const int8_t cc = t.c.v[beta[j] + 128][b_row[s] + 128];
-      g_col_s[j] = static_cast<uint16_t>((s + 128) << 8);
-      g_col_c[j] = static_cast<uint16_t>((cc + 128) << 8);
-      if (!t.a.ready[s + 128]) Fill(t.a, s, a_fn);
-      if (!t.y.ready[cc + 128]) FillRowAddQ<kAddKeySecond>(t.y, cc, q_y, y_fn);
-    }
-    }
-  pass2:
-    // Pass 2: two lookups per element, no checks.
-    {
-      const int8_t* const av = &t.a.v[0][128];
-      const int8_t* const yv = &t.y.v[0][128];
-      auto one = [&](int j) __attribute__((always_inline)) {
-        const int a = av[g_col_s[j] + row[j]];
-        out[j] = yv[g_col_c[j] + a];
-      };
-      int j = 0;
-      for (; j + 4 <= depth; j += 4) {
-        one(j);
-        one(j + 1);
-        one(j + 2);
-        one(j + 3);
+    if (key != last_key) {
+      const int32_t rs_r = static_cast<int32_t>(key >> 8) - 128;
+      const int32_t m_r = static_cast<int32_t>(key & 0xff) - 128;
+      // Pass 1a: s per column, and the row of a it selects.
+      if ((key ^ last_key) >> 8) {
+        const int8_t* const s_row = Row(t.s, rs_r, s_fn) + 128;
+        for (int j = 0; j < depth; ++j) {
+          const int s = s_row[gamma[j]];
+          if (__builtin_expect(!t.a.ready[s + 128], 0)) Fill(t.a, s, a_fn);
+          g_col_s[j] = static_cast<int8_t>(s);
+          g_col[j].a = static_cast<uint16_t>((s + 128) << 8);
+        }
       }
-      for (; j < depth; ++j) one(j);
+      last_key = key;
+      // Pass 1b: c per column, and the row of y it selects.
+      const int8_t* const b_row = Row(t.b, m_r, b_fn) + 128;
+      for (int j = 0; j < depth; ++j) {
+        const int cc = cv[g_col_c_row[j] + b_row[g_col_s[j]]];
+        if (__builtin_expect(!t.y.ready[cc + 128], 0)) {
+          FillRowAddQ<kAddKeySecond>(t.y, cc, q_y, y_fn);
+        }
+        g_col[j].y = static_cast<uint16_t>((cc + 128) << 8);
+      }
     }
+    // Pass 2: two lookups per element, no checks.
+    const ColRows* col = g_col;
+    int j = 0;
+    for (; j + 4 <= depth; j += 4) {
+      const int a0 = av[col[0].a + row[0]], a1 = av[col[1].a + row[1]];
+      const int a2 = av[col[2].a + row[2]], a3 = av[col[3].a + row[3]];
+      out[0] = yv[col[0].y + a0];
+      out[1] = yv[col[1].y + a1];
+      out[2] = yv[col[2].y + a2];
+      out[3] = yv[col[3].y + a3];
+      col += 4;
+      row += 4;
+      out += 4;
+    }
+    for (; j < depth; ++j, ++col) *out++ = yv[col->y + av[col->a + *row++]];
   }
   return kTfLiteOk;
 }
