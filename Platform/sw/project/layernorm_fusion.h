@@ -19,7 +19,10 @@
 //
 // Every tensor is only read or written while TFLM's memory plan keeps it
 // alive: m and v2 are written by their own producers, RSQRT runs unchanged,
-// and y is staged in a private buffer until the final ADD runs.
+// and y is computed when the final ADD runs, straight into its output. That
+// reads x, m and rs after their last planned use, which is safe because only
+// skipped ops lie in between. If the ops are not adjacent or the buffers
+// overlap badly, y is computed earlier and staged in a private buffer.
 namespace aaml {
 
 TfLiteRegistration WrapLayerNormMean(const TfLiteRegistration& original);

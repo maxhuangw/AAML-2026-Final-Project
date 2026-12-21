@@ -19,6 +19,7 @@
 #include "tensorflow/lite/micro/kernels/mul.h"
 #include "tensorflow/lite/micro/kernels/reduce.h"
 #include "tensorflow/lite/micro/kernels/sub.h"
+#include "tensorflow/lite/micro/micro_allocator.h"
 #include "tensorflow/lite/micro/micro_context.h"
 
 namespace aaml {
@@ -36,11 +37,11 @@ enum Role {
   kMeanD,       // skipped
   kAddEps,      // writes the staged v2 into its own output
   kRsqrtV2,     // runs unchanged
-  kMulGamma,    // computes y for every row into the staging buffer
+  kMulGamma,    // computes y into g_y, unless deferred to kAddOut
   kMulX,        // skipped
   kMulM,        // skipped
   kSubBeta,     // skipped
-  kAddOut,      // copies y into its own output
+  kAddOut,      // computes y into its output, or copies it from g_y
   kRoles
 };
 
@@ -84,7 +85,8 @@ int g_stage = -1;
 int8_t g_v2[kMaxRows];
 // RunOutput: (rs, m) << 16 | row, sorted so rows sharing pass 1 are adjacent.
 uint32_t g_row_order[kMaxRows];
-int8_t g_y[kMaxElements];
+int8_t g_y[kMaxElements];  // output, when it cannot be written in place
+bool g_deferred = false;   // the running chain computes at kAddOut
 // Per-column s and c of the row being normalized (RunOutput).
 // Stored as the byte offset of that table row, (value + 128) * 256.
 uint16_t g_col_s[kMaxElements];
@@ -741,7 +743,27 @@ TfLiteStatus RunStats(TfLiteContext* context, const Chain& c, int chain) {
   return kTfLiteOk;
 }
 
-TfLiteStatus RunOutput(TfLiteContext* context, const Chain& c, int chain) {
+// Whether the output can be computed at kAddOut, straight into its tensor.
+// That reads x, m and rs after their planned last use, so the ops from
+// kMulGamma to kAddOut must be adjacent (the skipped ones write nothing). The
+// output may start exactly at x (each element is read before it is written)
+// or miss it entirely; rs and m are copied into g_row_order first.
+bool CanDefer(TfLiteContext* context, const Chain& c, int chain) {
+  if (chain >= kMaxTableChains) return false;
+  for (int r = kMulGamma; r < kAddOut; ++r) {
+    const uintptr_t a = reinterpret_cast<uintptr_t>(g_entries[c.entry[r]].node);
+    const uintptr_t b = reinterpret_cast<uintptr_t>(g_entries[c.entry[r + 1]].node);
+    if (b - a != sizeof(tflite::NodeAndRegistration)) return false;
+  }
+  const int8_t* x = Eval(context, g_entries[c.entry[kMulX]].in0)->data.int8;
+  const int8_t* y = Eval(context, g_entries[c.entry[kAddOut]].out)->data.int8;
+  const uintptr_t xa = reinterpret_cast<uintptr_t>(x), ya = reinterpret_cast<uintptr_t>(y);
+  const uintptr_t n = static_cast<uintptr_t>(c.rows) * c.depth;
+  return xa == ya || xa + n <= ya || ya + n <= xa;
+}
+
+TfLiteStatus RunOutput(TfLiteContext* context, const Chain& c, int chain,
+                       int8_t* y_out) {
   const Entry& eg = g_entries[c.entry[kMulGamma]];
   const Entry& ex = g_entries[c.entry[kMulX]];
   const Entry& em = g_entries[c.entry[kMulM]];
@@ -768,7 +790,7 @@ TfLiteStatus RunOutput(TfLiteContext* context, const Chain& c, int chain) {
   if (chain >= kMaxTableChains) {
     for (int r = 0; r < c.rows; ++r) {
       const int8_t* row = x + r * depth;
-      int8_t* out = g_y + r * depth;
+      int8_t* out = y_out + r * depth;
       const int32_t rs_r = rs[r], m_r = m[r];
       for (int j = 0; j < depth; ++j) {
         const int8_t s = MulS(rs_r, gamma[j], q_s);
@@ -807,12 +829,14 @@ TfLiteStatus RunOutput(TfLiteContext* context, const Chain& c, int chain) {
     const int r = static_cast<int>(g_row_order[i] & 0xffffu);
     const uint32_t key = g_row_order[i] >> 16;
     const int8_t* row = x + r * depth;
-    int8_t* out = g_y + r * depth;
+    int8_t* out = y_out + r * depth;
     if (key == last_key) goto pass2;
     last_key = key;
     {
-    const int8_t* s_row = Row(t.s, rs[r], s_fn) + 128;  // s = s_row[gamma]
-    const int8_t* b_row = Row(t.b, m[r], b_fn) + 128;   // b = b_row[s]
+    const int32_t rs_r = static_cast<int32_t>(key >> 8) - 128;
+    const int32_t m_r = static_cast<int32_t>(key & 0xff) - 128;
+    const int8_t* s_row = Row(t.s, rs_r, s_fn) + 128;  // s = s_row[gamma]
+    const int8_t* b_row = Row(t.b, m_r, b_fn) + 128;   // b = b_row[s]
     // Pass 1: s and c per column (they do not depend on x), and the rows of
     // a and y those values select.
     for (int j = 0; j < depth; ++j) {
@@ -880,10 +904,16 @@ TfLiteStatus Invoke(Kind kind, TfLiteContext* context, TfLiteNode* node) {
     case kRsqrtV2:
       return g_original[kind].invoke(context, node);
     case kMulGamma:
-      return RunOutput(context, c, e->chain);
+      g_deferred = CanDefer(context, c, e->chain);
+      return g_deferred ? kTfLiteOk : RunOutput(context, c, e->chain, g_y);
     case kAddOut: {
       int8_t* y = Eval(context, e->out)->data.int8;
-      std::memcpy(y, g_y, static_cast<size_t>(c.rows) * c.depth);
+      if (g_deferred) {
+        const TfLiteStatus status = RunOutput(context, c, e->chain, y);
+        if (status != kTfLiteOk) return status;
+      } else {
+        std::memcpy(y, g_y, static_cast<size_t>(c.rows) * c.depth);
+      }
       if (g_trace != nullptr) g_trace(e->chain, y, c.rows * c.depth);
       g_active_chain = -1;
       g_stage = -1;
