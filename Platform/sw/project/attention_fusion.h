@@ -21,7 +21,8 @@
 //    t3 depends on (score byte, mask byte) only, so it is a 256-entry table per
 //    mask value, built with the TFLM per-element MUL/ADD formulas. MUL computes
 //    t3 for every element into a static buffer while scores and mask are
-//    alive; the two ADDs do nothing; SOFTMAX reads the buffer.
+//    alive; the two ADDs do nothing; SOFTMAX reads the buffer. With one mask
+//    value per column, SOFTMAX instead looks up each row as it needs it.
 //
 // The ops of a chain must run in order; otherwise Invoke returns an error.
 namespace aaml {
@@ -29,6 +30,12 @@ namespace aaml {
 TfLiteRegistration WrapAttentionMul(const TfLiteRegistration& original);
 TfLiteRegistration WrapAttentionAdd(const TfLiteRegistration& original);
 TfLiteRegistration WrapAttentionSoftmax(const TfLiteRegistration& original);
+
+// Whether this run keeps the tensor's rows PaddedStride apart instead of
+// contiguous (transpose_view.h): the scores and the probabilities of a fused
+// chain whose buffers have the room. BATCH_MATMUL asks before it writes the
+// scores and before it reads the probabilities.
+bool AttentionTensorIsPadded(TfLiteContext* context, int tensor);
 
 // Host test hooks. Disabled: every op runs its original kernel.
 void SetAttentionFusionEnabled(bool enabled);

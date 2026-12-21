@@ -12,6 +12,7 @@
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/kernels/mul.h"
 #include "tensorflow/lite/micro/micro_context.h"
+#include "transpose_view.h"
 
 namespace aaml {
 namespace {
@@ -199,15 +200,16 @@ __attribute__((noinline)) int32_t RowEntry(const ExpTable& t, int k,
 }
 
 // row_in(r, &max) returns row r of the softmax input and its largest value;
-// it is called once per row, before row r of out is written.
+// it is called once per row, before row r of out is written. Rows of out start
+// out_stride bytes apart; bytes past depth are set to 0.
 template <typename RowIn>
 void SoftmaxRowsT(const ExpTable& t, RowIn row_in, int8_t* out, int rows,
-                  int depth) {
+                  int depth, int out_stride) {
   const int depth4 = depth & ~3;
   for (int r = 0; r < rows; ++r) {
     int max_in_row;
     const int8_t* x = row_in(r, &max_in_row);
-    int8_t* y = out + r * depth;
+    int8_t* y = out + r * out_stride;
     int c = 0;
     const int base = 255 - max_in_row;  // table index = x + base
 
@@ -251,6 +253,7 @@ void SoftmaxRowsT(const ExpTable& t, RowIn row_in, int8_t* out, int rows,
       one(c + 3);
     }
     for (; c < depth; ++c) one(c);
+    for (; c < out_stride; ++c) y[c] = 0;
   }
 }
 
@@ -263,7 +266,7 @@ void SoftmaxRows(const ExpTable& t, const int8_t* in, int8_t* out, int rows,
     *max = m;
     return x;
   };
-  SoftmaxRowsT(t, row_in, out, rows, depth);
+  SoftmaxRowsT(t, row_in, out, rows, depth, depth);
 }
 
 // The exp table, rows and depth for a softmax node this file handles, or
@@ -409,7 +412,7 @@ constexpr int kMaxDepth = 4096;
 const int8_t* g_col_lut[kMaxDepth];  // RunScores: table of each mask column
 // Per-column case: the scores RunScores left for RunProb to look up.
 const int8_t* g_scores = nullptr;
-int g_scores_n = 0, g_scores_depth = 0;
+int g_scores_n = 0, g_scores_depth = 0, g_scores_stride = 0;
 bool g_scores_pending = false;
 int8_t g_score_row[kMaxDepth];
 
@@ -417,7 +420,7 @@ int8_t g_score_row[kMaxDepth];
 // row's largest value, which the softmax needs first.
 inline const int8_t* ScoreRow(int r, int* max) {
   const int depth = g_scores_depth;
-  const int8_t* in = g_scores + r * depth;
+  const int8_t* in = g_scores + r * g_scores_stride;
   const int8_t* const* lut = g_col_lut;
   int8_t* t3 = g_score_row;
   int8_t* const end = g_score_row + depth;
@@ -450,6 +453,27 @@ void MaterializeScores() {
     std::memcpy(g_t3 + r * g_scores_depth, ScoreRow(r, &max), g_scores_depth);
   }
   g_scores_pending = false;
+}
+
+// Whether the chain runs with padded rows. Everything it depends on is fixed
+// once the tensors are allocated, so each op of the chain gets one answer.
+bool ChainIsPadded(TfLiteContext* context, const Chain& c) {
+  const Entry& ec = g_entries[c.entry[kScale]];
+  const Entry& es = g_entries[c.entry[kProb]];
+  if (!HasPaddedRoom(ec.in0) || !HasPaddedRoom(es.out)) return false;
+  const TfLiteEvalTensor* scores = Eval(context, ec.in0);
+  const TfLiteEvalTensor* mask = Eval(context, g_entries[c.entry[kMask]].in1);
+  int rows, depth;
+  if (SoftmaxSetup(context, es.node, &rows, &depth) == nullptr ||
+      depth > kMaxDepth || FlatSize(mask) != depth ||
+      FlatSize(scores) != rows * depth || rows * depth == depth) {
+    return false;
+  }
+  // The softmax writes row r after reading row r of the scores.
+  const int8_t* in = scores->data.int8;
+  const int8_t* out = Eval(context, es.out)->data.int8;
+  const int n = rows * PaddedStride(depth);
+  return out + n <= in || out <= in || in + n <= out;
 }
 
 TfLiteStatus RunScores(TfLiteContext* context, const Chain& c) {
@@ -493,6 +517,7 @@ TfLiteStatus RunScores(TfLiteContext* context, const Chain& c) {
     g_scores = s;
     g_scores_n = n;
     g_scores_depth = depth;
+    g_scores_stride = ChainIsPadded(context, c) ? PaddedStride(depth) : depth;
     g_scores_pending = true;
   } else {
     for (int i = 0; i < n; ++i) g_t3[i] = lut_for(mk[i])[s[i]];
@@ -507,9 +532,17 @@ TfLiteStatus SoftmaxOriginalOrFast(TfLiteContext* context, TfLiteNode* node,
   return g_original[kSoftmax].invoke(context, node);
 }
 
-void TraceSoftmax(TfLiteContext* context, TfLiteNode* node) {
+void TraceSoftmax(TfLiteContext* context, TfLiteNode* node, int stride = 0) {
   if (g_trace == nullptr) return;
   const TfLiteEvalTensor* out = tflite::micro::GetEvalOutput(context, node, 0);
+  const int depth = out->dims->data[out->dims->size - 1];
+  if (stride > depth) {
+    for (int r = 0; r * depth < FlatSize(out); ++r) {
+      std::memcpy(g_t3 + r * depth, out->data.int8 + r * stride, depth);
+    }
+    g_trace(g_softmax_seen++, g_t3, FlatSize(out));
+    return;
+  }
   g_trace(g_softmax_seen++, out->data.int8, FlatSize(out));
 }
 
@@ -547,15 +580,20 @@ TfLiteStatus Invoke(Kind kind, TfLiteContext* context, TfLiteNode* node) {
         const ExpTable* t = SoftmaxSetup(context, node, &rows, &depth);
         int8_t* out = tflite::micro::GetEvalOutput(context, node, 0)->data.int8;
         const int n = g_scores_n;
-        const bool safe = out + n <= g_scores || g_scores + n <= out ||
+        const bool safe = g_scores_stride != g_scores_depth ||
+                          out + n <= g_scores || g_scores + n <= out ||
                           out <= g_scores;
         if (t != nullptr && safe && depth == g_scores_depth &&
             rows * depth == n) {
           g_scores_pending = false;
-          SoftmaxRowsT(*t, [](int r, int* max) { return ScoreRow(r, max); }, out, rows, depth);
-          TraceSoftmax(context, node);
+          SoftmaxRowsT(*t, [](int r, int* max) { return ScoreRow(r, max); },
+                       out, rows, depth, g_scores_stride);
+          TraceSoftmax(context, node, g_scores_stride);
           return kTfLiteOk;
         }
+        // ChainIsPadded has checked the same conditions, and the reader of
+        // the output expects padded rows.
+        if (g_scores_stride != g_scores_depth) return kTfLiteError;
         MaterializeScores();
       }
       const TfLiteStatus status = SoftmaxOriginalOrFast(context, node, g_t3);
@@ -624,6 +662,19 @@ TfLiteRegistration WrapAttentionAdd(const TfLiteRegistration& original) {
 }
 TfLiteRegistration WrapAttentionSoftmax(const TfLiteRegistration& original) {
   return Wrap<kSoftmax>(original);
+}
+
+bool AttentionTensorIsPadded(TfLiteContext* context, int tensor) {
+  if (!g_enabled || !HasPaddedRoom(tensor)) return false;
+  if (!g_resolved) Resolve(context);
+  for (int i = 0; i < g_chain_count; ++i) {
+    const Chain& c = g_chains[i];
+    if (g_entries[c.entry[kScale]].in0 == tensor ||
+        g_entries[c.entry[kProb]].out == tensor) {
+      return ChainIsPadded(context, c);
+    }
+  }
+  return false;
 }
 
 void SetAttentionFusionEnabled(bool enabled) {

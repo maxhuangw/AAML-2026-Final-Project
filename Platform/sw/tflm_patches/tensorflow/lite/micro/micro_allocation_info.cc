@@ -361,6 +361,19 @@ TfLiteStatus AllocationInfoBuilder::MarkAllocationLifetimes(
       in->last_used = std::max(in->last_used, out->last_used);
       out->needs_allocating = false;
     }
+    // Attention scores and probabilities: room for rows padded to 4 bytes.
+    for (int i = 0; i < static_cast<int>(operators_size); ++i) {
+      int bytes = 0;
+      const int tensor = aaml::PaddableOutput(model_, i, &bytes);
+      if (tensor < 0) continue;
+      AllocationInfo* info = &subgraph_allocation_info[tensor];
+      if (!info->needs_allocating ||
+          info->offline_offset != kOnlinePlannedBuffer) {
+        continue;
+      }
+      info->bytes = std::max(info->bytes, static_cast<size_t>(bytes));
+      aaml::AddPaddedTensor(tensor);
+    }
   }
   return kTfLiteOk;
 }

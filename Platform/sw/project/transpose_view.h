@@ -36,6 +36,23 @@ bool IsTransposeView(int input_tensor, int output_tensor);
 bool OperandIsInterleaved(int tensor);
 bool OutputIsInterleaved(int tensor);
 
+// Padded rows. The attention scores and their SOFTMAX have rows of `tokens`
+// bytes, but the NPU needs row strides that are a multiple of 4. The planner
+// gives these tensors room for rows rounded up to PaddedStride, so that the
+// NPU can write the scores and read the probabilities in place. Whether a run
+// uses that layout is decided by attention_fusion.h; otherwise the rows are
+// contiguous as usual.
+inline int PaddedStride(int depth) { return (depth + 3) & ~3; }
+
+// The output tensor of operator op_index if it should get padded room (and,
+// in *bytes, how much), else -1: BATCH_MATMUL read by one MUL, or SOFTMAX read
+// by one BATCH_MATMUL as its first operand.
+int PaddableOutput(const tflite::Model* model, int op_index, int* bytes);
+// Called by the planner once the tensor has the room. ClearTransposeViews
+// forgets these too.
+void AddPaddedTensor(int tensor);
+bool HasPaddedRoom(int tensor);
+
 // Host test hook. Disabled: a planned TRANSPOSE permutes its shared buffer
 // for real, and BATCH_MATMUL sees ordinary tensors.
 void SetTransposeViewsEnabled(bool enabled);

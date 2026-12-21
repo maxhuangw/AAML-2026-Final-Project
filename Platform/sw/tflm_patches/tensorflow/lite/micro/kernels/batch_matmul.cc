@@ -27,6 +27,7 @@ limitations under the License.
 #include "tensorflow/lite/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/micro_log.h"
+#include "attention_fusion.h"
 #include "transpose_view.h"
 
 namespace tflite {
@@ -452,23 +453,32 @@ bool TryBatchMatMulWithPackedRhs(const OpData& data,
 }
 
 // PROJECT PATCH: a product whose operands or output hold the interleaved
-// attention layout [tokens, heads, depth] (project/transpose_view.h). The
-// planner has checked the shapes: rank 4, one batch, equal head counts.
-void EvalInterleaved(const OpData& data, const TfLiteEvalTensor& lhs,
-                     bool lhs_interleaved, const TfLiteEvalTensor& rhs,
-                     bool rhs_interleaved, bool adj_y,
-                     TfLiteEvalTensor* output, bool output_interleaved) {
+// attention layout [tokens, heads, depth], or rows padded to 4 bytes
+// (project/transpose_view.h). The planner has checked the shapes: rank 4, one
+// batch, equal head counts.
+struct Layout {
+  bool interleaved, padded;
+};
+void EvalHeadwise(const OpData& data, const TfLiteEvalTensor& lhs,
+                  Layout lhs_layout, const TfLiteEvalTensor& rhs,
+                  bool rhs_interleaved, bool adj_y, TfLiteEvalTensor* output,
+                  Layout output_layout) {
   const FullyConnectedParams params = MakeInt8Params(data);
   const int heads = lhs.dims->data[1];
   const int m = lhs.dims->data[2], k = lhs.dims->data[3];
   const int rhs_rows = rhs.dims->data[2], rhs_cols = rhs.dims->data[3];
   const int n = adj_y ? rhs_rows : rhs_cols;
-  const aaml::GemmStrides strides = {lhs_interleaved ? heads * k : k,
-                                     rhs_interleaved ? heads * rhs_cols : rhs_cols,
-                                     output_interleaved ? heads * n : n};
-  const int a_step = lhs_interleaved ? k : m * k;
-  const int b_step = rhs_interleaved ? rhs_cols : rhs_rows * rhs_cols;
-  const int c_step = output_interleaved ? n : m * n;
+  const auto stride = [heads](Layout layout, int cols) {
+    return layout.interleaved ? heads * cols
+                              : layout.padded ? aaml::PaddedStride(cols) : cols;
+  };
+  const aaml::GemmStrides strides = {
+      stride(lhs_layout, k), rhs_interleaved ? heads * rhs_cols : rhs_cols,
+      stride(output_layout, n)};
+  // From one head to the next.
+  const int a_step = lhs_layout.interleaved ? k : m * strides.a;
+  const int b_step = rhs_interleaved ? rhs_cols : rhs_rows * strides.b;
+  const int c_step = output_layout.interleaved ? n : m * strides.c;
   for (int h = 0; h < heads; ++h) {
     const int8_t* a = lhs.data.int8 + h * a_step;
     const int8_t* b = rhs.data.int8 + h * b_step;
@@ -571,14 +581,19 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
   bool adj_y = op_context.params->adj_y;
   bool adj_x = op_context.params->adj_x;
 
-  const bool lhs_interleaved = aaml::OperandIsInterleaved(node->inputs->data[0]);
+  const int lhs_index = node->inputs->data[0];
+  const int output_index = node->outputs->data[0];
+  const Layout lhs_layout = {aaml::OperandIsInterleaved(lhs_index),
+                             aaml::AttentionTensorIsPadded(context, lhs_index)};
   const bool rhs_interleaved = aaml::OperandIsInterleaved(node->inputs->data[1]);
-  const bool output_interleaved =
-      aaml::OutputIsInterleaved(node->outputs->data[0]);
-  if (lhs_interleaved || rhs_interleaved || output_interleaved) {
+  const Layout output_layout = {
+      aaml::OutputIsInterleaved(output_index),
+      aaml::AttentionTensorIsPadded(context, output_index)};
+  if (lhs_layout.interleaved || lhs_layout.padded || rhs_interleaved ||
+      output_layout.interleaved || output_layout.padded) {
     TF_LITE_ENSURE(context, op_data->quantization != nullptr && !adj_x);
-    EvalInterleaved(*op_data, *lhs, lhs_interleaved, *rhs, rhs_interleaved,
-                    adj_y, output, output_interleaved);
+    EvalHeadwise(*op_data, *lhs, lhs_layout, *rhs, rhs_interleaved, adj_y,
+                 output, output_layout);
     return kTfLiteOk;
   }
 
