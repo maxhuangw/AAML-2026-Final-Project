@@ -1,6 +1,8 @@
 #ifndef PLATFORM_SW_PROJECT_ADD_TABLE_H_
 #define PLATFORM_SW_PROJECT_ADD_TABLE_H_
 
+#include <cstdint>
+
 #include "tensorflow/lite/c/common.h"
 
 // int8 ADD through a per-node 256 x 256 table.
@@ -23,6 +25,15 @@
 namespace aaml {
 
 TfLiteRegistration WrapTableAdd(const TfLiteRegistration& original);
+
+// The same ADD, also handing out each finished output row of `depth` bytes and
+// its sum while the row is still in the D-cache. Returns false, without having
+// written anything, unless both inputs have the output's shape, everything is
+// 4-byte aligned and depth is a multiple of 4 up to 512; run the node normally
+// then.
+typedef void (*AddRowFn)(void* arg, int row, const int8_t* data, int32_t sum);
+bool AddTableByRows(TfLiteContext* context, TfLiteNode* node, int depth,
+                    AddRowFn fn, void* arg);
 
 // Host test hooks. Disabled: the original kernel runs.
 void SetAddTableEnabled(bool enabled);

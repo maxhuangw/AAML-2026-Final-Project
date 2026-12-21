@@ -160,8 +160,17 @@ int SuffixSize(const tflite::RuntimeShape& in, const tflite::RuntimeShape& out) 
   return size;
 }
 
-TfLiteStatus Invoke(TfLiteContext* context, TfLiteNode* node) {
-  if (!g_enabled) return g_original.invoke(context, node);
+// One int8 ADD this file handles: tensors, sizes and its table.
+struct Op {
+  const int8_t* x;
+  const int8_t* y;
+  int8_t* o;
+  int n, n1, n2;  // elements of the output, and of each input (it repeats)
+  Slot* s;
+};
+
+bool Setup(TfLiteContext* context, TfLiteNode* node, Op* op) {
+  if (!g_enabled) return false;
   const TfLiteEvalTensor* in1 =
       tflite::micro::GetEvalInput(context, node, tflite::kAddInputTensor1);
   const TfLiteEvalTensor* in2 =
@@ -170,43 +179,77 @@ TfLiteStatus Invoke(TfLiteContext* context, TfLiteNode* node) {
       tflite::micro::GetEvalOutput(context, node, tflite::kAddOutputTensor);
   if (out->type != kTfLiteInt8 || in1->type != kTfLiteInt8 ||
       in2->type != kTfLiteInt8 || node->user_data == nullptr) {
-    return g_original.invoke(context, node);
+    return false;
   }
   const tflite::RuntimeShape out_shape = tflite::micro::GetTensorShape(out);
-  const int n = out_shape.FlatSize();
-  const int n1 = SuffixSize(tflite::micro::GetTensorShape(in1), out_shape);
-  const int n2 = SuffixSize(tflite::micro::GetTensorShape(in2), out_shape);
-  if (n1 <= 0 || n2 <= 0 || n % n1 != 0 || n % n2 != 0) {
-    return g_original.invoke(context, node);
+  op->n = out_shape.FlatSize();
+  op->n1 = SuffixSize(tflite::micro::GetTensorShape(in1), out_shape);
+  op->n2 = SuffixSize(tflite::micro::GetTensorShape(in2), out_shape);
+  if (op->n1 <= 0 || op->n2 <= 0 || op->n % op->n1 != 0 ||
+      op->n % op->n2 != 0) {
+    return false;
   }
-  const auto* data = static_cast<const tflite::OpDataAdd*>(node->user_data);
-  Slot* s = Find(node, *data);
-  if (s == nullptr) return g_original.invoke(context, node);
+  op->s = Find(node, *static_cast<const tflite::OpDataAdd*>(node->user_data));
+  op->x = tflite::micro::GetTensorData<int8_t>(in1);
+  op->y = tflite::micro::GetTensorData<int8_t>(in2);
+  op->o = tflite::micro::GetTensorData<int8_t>(out);
+  return op->s != nullptr;
+}
 
-  const int8_t* x = tflite::micro::GetTensorData<int8_t>(in1);
-  const int8_t* y = tflite::micro::GetTensorData<int8_t>(in2);
-  int8_t* o = tflite::micro::GetTensorData<int8_t>(out);
+bool WordAligned(const Op& op) {
+  return ((reinterpret_cast<uintptr_t>(op.x) |
+           reinterpret_cast<uintptr_t>(op.y) |
+           reinterpret_cast<uintptr_t>(op.o)) & 3u) == 0;
+}
+
+// o = t[x][y] for n elements, n a multiple of 4, all pointers 4-byte aligned.
+// With kSum (n <= 512) returns the sum of the outputs, else 0.
+//
+// Four elements per step (little-endian). The table index is
+// (x + 128) << 8 | (y + 128); flipping each byte's top bit adds 128, and each
+// of p02, p13 holds two indices. The sum adds output + 128 in two 16-bit
+// lanes, which hold 256 values of at most 255.
+template <bool kSum>
+inline int32_t AddWords(const int8_t* t, const int8_t* x, const int8_t* y,
+                        int8_t* o, int n) {
+  constexpr uint32_t kEven = 0x00ff00ffu, kFlip = 0x80808080u;
+  const auto* tu = reinterpret_cast<const uint8_t*>(t);
+  const Word* xw = reinterpret_cast<const Word*>(x);
+  const Word* yw = reinterpret_cast<const Word*>(y);
+  Word* ow = reinterpret_cast<Word*>(o);
+  Word* const end = ow + n / 4;
+  uint32_t lanes = 0;
+  while (ow != end) {
+    const uint32_t a = *xw++ ^ kFlip, b = *yw++ ^ kFlip;
+    const uint32_t p02 = ((a & kEven) << 8) | (b & kEven);
+    const uint32_t p13 = (a & ~kEven) | ((b >> 8) & kEven);
+    const uint32_t v0 = tu[p02 & 0xffffu], v1 = tu[p13 & 0xffffu];
+    const uint32_t v2 = tu[p02 >> 16], v3 = tu[p13 >> 16];
+    const uint32_t v02 = v0 | (v2 << 16), v13 = v1 | (v3 << 16);
+    *ow++ = v02 | (v13 << 8);
+    if (kSum) {
+      lanes += v02 ^ (kFlip & kEven);
+      lanes += v13 ^ (kFlip & kEven);
+    }
+  }
+  if (!kSum) return 0;
+  return static_cast<int32_t>((lanes & 0xffffu) + (lanes >> 16)) - 128 * n;
+}
+
+TfLiteStatus Invoke(TfLiteContext* context, TfLiteNode* node) {
+  Op op;
+  if (!Setup(context, node, &op)) return g_original.invoke(context, node);
+  const Slot* const s = op.s;
+  const int8_t* const x = op.x;
+  const int8_t* const y = op.y;
+  int8_t* const o = op.o;
+  const int n = op.n, n1 = op.n1, n2 = op.n2;
   if (n1 == n && n2 == n) {
     const int8_t* const t = &s->t[0][0];
     int k = 0;
-    if (((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(y) |
-          reinterpret_cast<uintptr_t>(o)) & 3u) == 0) {
-      // Four elements per step (little-endian). The table index is
-      // (x + 128) << 8 | (y + 128); flipping each byte's top bit adds 128,
-      // and each of p02, p13 holds two indices.
-      constexpr uint32_t kEven = 0x00ff00ffu, kFlip = 0x80808080u;
-      const auto* tu = reinterpret_cast<const uint8_t*>(t);
-      const Word* xw = reinterpret_cast<const Word*>(x);
-      const Word* yw = reinterpret_cast<const Word*>(y);
-      Word* ow = reinterpret_cast<Word*>(o);
-      for (; k + 4 <= n; k += 4) {
-        const uint32_t a = *xw++ ^ kFlip, b = *yw++ ^ kFlip;
-        const uint32_t p02 = ((a & kEven) << 8) | (b & kEven);
-        const uint32_t p13 = (a & ~kEven) | ((b >> 8) & kEven);
-        const uint32_t v0 = tu[p02 & 0xffffu], v1 = tu[p13 & 0xffffu];
-        const uint32_t v2 = tu[p02 >> 16], v3 = tu[p13 >> 16];
-        *ow++ = v0 | (v1 << 8) | (v2 << 16) | (v3 << 24);
-      }
+    if (WordAligned(op)) {
+      k = n & ~3;
+      AddWords<false>(t, x, y, o, k);
     }
     for (; k < n; ++k) o[k] = t[(x[k] + 128) * 256 + y[k] + 128];
     return kTfLiteOk;
@@ -227,6 +270,23 @@ TfLiteRegistration WrapTableAdd(const TfLiteRegistration& original) {
   TfLiteRegistration r = original;
   r.invoke = Invoke;
   return r;
+}
+
+bool AddTableByRows(TfLiteContext* context, TfLiteNode* node, int depth,
+                    AddRowFn fn, void* arg) {
+  Op op;
+  if (depth <= 0 || depth > 512 || depth % 4 != 0 ||
+      !Setup(context, node, &op) || op.n1 != op.n || op.n2 != op.n ||
+      op.n % depth != 0 || !WordAligned(op)) {
+    return false;
+  }
+  for (int r = 0; r * depth < op.n; ++r) {
+    const int at = r * depth;
+    const int32_t sum = AddWords<true>(&op.s->t[0][0], op.x + at, op.y + at,
+                                       op.o + at, depth);
+    fn(arg, r, op.o + at, sum);
+  }
+  return true;
 }
 
 void SetAddTableEnabled(bool enabled) { g_enabled = enabled; }

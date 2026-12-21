@@ -6,6 +6,7 @@
 #include <cstring>
 #include <limits>
 
+#include "add_table.h"
 #include "npu_gemm.h"
 #include "requant_thresholds.h"
 #include "tensorflow/lite/c/builtin_op_data.h"
@@ -35,7 +36,8 @@ enum Kind { kMean, kSquaredDifference, kAdd, kRsqrt, kMul, kSub, kKinds };
 // Position of an op inside a matched chain; see layernorm_fusion.h.
 enum Role {
   kNone = -1,
-  kMeanX = 0,   // m = MEAN(x): computes m (own output) and v2 for every row
+  kMeanX = 0,   // m = MEAN(x): m (own output) and v2 for every row, unless the
+                // ADD that made x has already computed them (RunAddWithStats)
   kSqDiff,      // skipped
   kMeanD,       // skipped
   kAddEps,      // writes the staged v2 into its own output
@@ -76,6 +78,7 @@ struct Entry {
   bool in0_const, in1_const;
   int chain;  // -1 when not part of a fused chain
   Role role;
+  int feeds;  // chain whose x this ADD produces, or -1
 };
 
 struct Chain {
@@ -96,7 +99,8 @@ int g_cursor = 0;
 // State handed from one op of the running chain to the next.
 int g_active_chain = -1;
 int g_stage = -1;
-int8_t g_v2[kMaxRows];
+int8_t g_v2[kMaxRows], g_m[kMaxRows];
+int g_stats_chain = -1;    // chain whose statistics its input ADD left there
 // RunOutput: (rs, m) << 16 | row, sorted so rows sharing pass 1 are adjacent.
 uint32_t g_row_order[kMaxRows];
 int8_t g_y[kMaxElements];  // output, when it cannot be written in place
@@ -729,6 +733,7 @@ void Resolve(TfLiteContext* context) {
   for (int i = 0; i < g_entry_count; ++i) {
     g_entries[i].chain = -1;
     g_entries[i].role = kNone;
+    g_entries[i].feeds = -1;
   }
   for (int i = 0; i < g_entry_count; ++i) {
     if (g_entries[i].kind != kMean || g_entries[i].chain >= 0) continue;
@@ -743,6 +748,10 @@ void Resolve(TfLiteContext* context) {
     for (int r = 0; r < kRoles; ++r) {
       g_entries[c.entry[r]].chain = k;
       g_entries[c.entry[r]].role = static_cast<Role>(r);
+    }
+    const int producer = ProducerOf(g_entries[c.entry[kMeanX]].in0);
+    if (producer >= 0 && g_entries[producer].kind == kAdd) {
+      g_entries[producer].feeds = k;
     }
   }
 }
@@ -762,25 +771,32 @@ Entry* Find(TfLiteNode* node) {
 
 // ---- Fused evaluation. ----
 
-TfLiteStatus RunStats(TfLiteContext* context, const Chain& c, int chain) {
+// Mean and variance of each row of x: m, and v2 = variance + eps, into g_m
+// and g_v2.
+struct Stats {
+  FastMean fast_x, fast_d;
+  ArithmeticParams add_eps;
+  AddQ sdq;
+  int8_t eps;
+  int depth;
+  Table* sd;  // null: compute the squared differences directly
+
+  Stats(TfLiteContext* context, const Chain& c, int chain);
+  void Row(int r, const int8_t* row, int32_t sum) const;
+};
+
+Stats::Stats(TfLiteContext* context, const Chain& c, int chain) {
   const Entry& em = g_entries[c.entry[kMeanX]];
   const Entry& esd = g_entries[c.entry[kSqDiff]];
   const Entry& emd = g_entries[c.entry[kMeanD]];
   const Entry& eeps = g_entries[c.entry[kAddEps]];
-  const int8_t* x = Eval(context, em.in0)->data.int8;
-  int8_t* m = Eval(context, em.out)->data.int8;
-  const int8_t eps = Eval(context, eeps.in1)->data.int8[0];
   const auto* mean_x = static_cast<const tflite::OpDataReduce*>(em.node->user_data);
   const auto* mean_d = static_cast<const tflite::OpDataReduce*>(emd.node->user_data);
-  const ArithmeticParams sd =
-      static_cast<const SquaredDifferenceOpData*>(esd.node->user_data)
-          ->arithmetic_params;
-  const ArithmeticParams add_eps =
-      AddParams(static_cast<const tflite::OpDataAdd*>(eeps.node->user_data));
-  const AddQ sdq = MakeAddQ(sd);
-  const int depth = c.depth;
-  Table* sd_table = chain < kMaxTableChains ? &g_tables[chain].sd : nullptr;
-  FastMean fast_x, fast_d;
+  eps = Eval(context, eeps.in1)->data.int8[0];
+  sdq = MakeAddQ(static_cast<const SquaredDifferenceOpData*>(esd.node->user_data)
+                     ->arithmetic_params);
+  add_eps = AddParams(static_cast<const tflite::OpDataAdd*>(eeps.node->user_data));
+  depth = c.depth;
   if (chain < kMaxTableChains) {
     ChainTables& t = g_tables[chain];
     if (!t.means_ready) {
@@ -790,53 +806,74 @@ TfLiteStatus RunStats(TfLiteContext* context, const Chain& c, int chain) {
     }
     fast_x = t.mean_x;
     fast_d = t.mean_d;
+    sd = &t.sd;
   } else {
     fast_x = MakeFastMean(mean_x, depth);
     fast_d = MakeFastMean(mean_d, depth);
+    sd = nullptr;
   }
-  const auto sd_fn = [sdq](int32_t mean, int32_t v) {
-    return SquaredDifferenceS(v, mean, sdq);
-  };
+}
+
+// sum is the sum of the row's `depth` bytes.
+inline void Stats::Row(int r, const int8_t* row, int32_t sum) const {
+  const int8_t mean = MeanOfRow(fast_x, sum);
+  g_m[r] = mean;
+  int32_t sum_sq = 0;
+  if (sd != nullptr) {
+    if (!sd->ready[mean + 128]) {
+      const AddQ q = sdq;
+      FillRowAddQ<kSqDiffKeySecond>(*sd, mean, q, [q](int32_t k, int32_t v) {
+        return SquaredDifferenceS(v, k, q);
+      });
+    }
+    const int8_t* sq = sd->v[mean + 128] + 128;
+    int32_t q0 = 0, q1 = 0, q2 = 0, q3 = 0;
+    int j = 0;
+    for (; j + 4 <= depth; j += 4) {
+      q0 += sq[row[j]];
+      q1 += sq[row[j + 1]];
+      q2 += sq[row[j + 2]];
+      q3 += sq[row[j + 3]];
+    }
+    for (; j < depth; ++j) q0 += sq[row[j]];
+    sum_sq = q0 + q1 + q2 + q3;
+  } else {
+    for (int j = 0; j < depth; ++j) sum_sq += SquaredDifferenceS(row[j], mean, sdq);
+  }
+  g_v2[r] = Add(MeanOfRow(fast_d, sum_sq), eps, add_eps);
+}
+
+void RunStats(TfLiteContext* context, const Chain& c, int chain) {
+  const Stats stats(context, c, chain);
+  const int8_t* x = Eval(context, g_entries[c.entry[kMeanX]].in0)->data.int8;
+  const int depth = c.depth;
   for (int r = 0; r < c.rows; ++r) {
     const int8_t* row = x + r * depth;
-    int32_t sum = 0;
-    {
-      int32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
-      int j = 0;
-      for (; j + 4 <= depth; j += 4) {
-        s0 += row[j];
-        s1 += row[j + 1];
-        s2 += row[j + 2];
-        s3 += row[j + 3];
-      }
-      for (; j < depth; ++j) s0 += row[j];
-      sum = s0 + s1 + s2 + s3;
+    int32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+    int j = 0;
+    for (; j + 4 <= depth; j += 4) {
+      s0 += row[j];
+      s1 += row[j + 1];
+      s2 += row[j + 2];
+      s3 += row[j + 3];
     }
-    const int8_t mean = MeanOfRow(fast_x, sum);
-    m[r] = mean;
-    int32_t sum_sq = 0;
-    if (sd_table != nullptr) {
-      if (!sd_table->ready[mean + 128]) {
-        FillRowAddQ<kSqDiffKeySecond>(*sd_table, mean, sdq, sd_fn);
-      }
-      const int8_t* sq = sd_table->v[mean + 128] + 128;
-      int32_t q0 = 0, q1 = 0, q2 = 0, q3 = 0;
-      int j = 0;
-      for (; j + 4 <= depth; j += 4) {
-        q0 += sq[row[j]];
-        q1 += sq[row[j + 1]];
-        q2 += sq[row[j + 2]];
-        q3 += sq[row[j + 3]];
-      }
-      for (; j < depth; ++j) q0 += sq[row[j]];
-      sum_sq = q0 + q1 + q2 + q3;
-    } else {
-      for (int j = 0; j < depth; ++j) sum_sq += SquaredDifferenceS(row[j], mean, sdq);
-    }
-    const int8_t var = MeanOfRow(fast_d, sum_sq);
-    g_v2[r] = Add(var, eps, add_eps);
+    for (; j < depth; ++j) s0 += row[j];
+    stats.Row(r, row, s0 + s1 + s2 + s3);
   }
-  return kTfLiteOk;
+}
+
+// The ADD that produces a chain's x: computes x and, row by row, the chain's
+// statistics. They wait in g_m and g_v2 for the chain's first MEAN. False if
+// the ADD must run normally.
+bool RunAddWithStats(TfLiteContext* context, TfLiteNode* node, int chain) {
+  const Chain& c = g_chains[chain];
+  const Stats stats(context, c, chain);
+  return AddTableByRows(
+      context, node, c.depth,
+      [](void* arg, int r, const int8_t* row, int32_t sum) {
+        static_cast<const Stats*>(arg)->Row(r, row, sum);
+      },
+      const_cast<Stats*>(&stats));
 }
 
 // RSQRT of v2. False when the original kernel must run: no table set, or a
@@ -1005,6 +1042,13 @@ TfLiteStatus RunOutput(TfLiteContext* context, const Chain& c, int chain,
 TfLiteStatus Invoke(Kind kind, TfLiteContext* context, TfLiteNode* node) {
   if (!g_resolved) Resolve(context);
   Entry* e = Find(node);
+  if (kind == kAdd && e != nullptr && e->chain < 0 && e->feeds >= 0) {
+    g_stats_chain = -1;
+    if (g_enabled && RunAddWithStats(context, node, e->feeds)) {
+      g_stats_chain = e->feeds;
+      return kTfLiteOk;
+    }
+  }
   if (e == nullptr || e->chain < 0) {
     return g_original[kind].invoke(context, node);
   }
@@ -1027,7 +1071,10 @@ TfLiteStatus Invoke(Kind kind, TfLiteContext* context, TfLiteNode* node) {
   g_stage = e->role;
   switch (e->role) {
     case kMeanX:
-      return RunStats(context, c, e->chain);
+      if (g_stats_chain != e->chain) RunStats(context, c, e->chain);
+      g_stats_chain = -1;
+      std::memcpy(Eval(context, e->out)->data.int8, g_m, c.rows);
+      return kTfLiteOk;
     case kAddEps: {
       int8_t* v2 = Eval(context, e->out)->data.int8;
       std::memcpy(v2, g_v2, c.rows);
@@ -1070,6 +1117,7 @@ TfLiteStatus Prepare(Kind kind, TfLiteContext* context, TfLiteNode* node) {
     for (int i = 0; i < kMaxTableChains; ++i) g_table_owner[i] = nullptr;
   }
   g_cursor = 0;
+  g_stats_chain = -1;
   g_active_chain = -1;
   g_stage = -1;
   if (g_entry_count >= kMaxEntries || node->outputs->size != 1 ||
@@ -1086,6 +1134,7 @@ TfLiteStatus Prepare(Kind kind, TfLiteContext* context, TfLiteNode* node) {
   e.in1_const = node->inputs->size > 1 && InputIsConst(context, node, 1);
   e.chain = -1;
   e.role = kNone;
+  e.feeds = -1;
   return kTfLiteOk;
 }
 

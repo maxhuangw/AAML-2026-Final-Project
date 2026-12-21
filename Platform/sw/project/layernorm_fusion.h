@@ -17,6 +17,9 @@
 // arithmetic and quantization parameters, so y is bit-identical to running
 // the ten ops. Any chain that does not match exactly runs the original ops.
 //
+// When x comes from an ADD that add_table.h handles, m and v2 are computed in
+// that ADD, one row behind it, and staged until the ops that own them run.
+//
 // Every tensor is only read or written while TFLM's memory plan keeps it
 // alive: m and v2 are written by their own producers, RSQRT runs unchanged,
 // and y is computed when the final ADD runs, straight into its output. That
