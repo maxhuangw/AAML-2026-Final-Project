@@ -86,8 +86,9 @@ int8_t g_v2[kMaxRows];
 uint32_t g_row_order[kMaxRows];
 int8_t g_y[kMaxElements];
 // Per-column s and c of the row being normalized (RunOutput).
-int8_t g_col_s[kMaxElements];
-int8_t g_col_c[kMaxElements];
+// Stored as the byte offset of that table row, (value + 128) * 256.
+uint16_t g_col_s[kMaxElements];
+uint16_t g_col_c[kMaxElements];
 
 const TfLiteEvalTensor* Eval(TfLiteContext* context, int index) {
   return context->GetEvalTensor(context, index);
@@ -293,6 +294,14 @@ inline int8_t SquaredDifferenceS(int32_t x, int32_t y, const AddQ q) {
 struct Table {
   int8_t v[256][256];  // v[key + 128][x + 128]
   bool ready[256];
+  // ADD/SUB/SquaredDifference tables only (FillAddQ): the rescaled x term
+  // for every x, and thr[w + 128], the smallest pre-requant sum whose output
+  // is >= w (lo < w <= hi). Both depend only on the node's parameters.
+  bool aux_ready;
+  int kind;  // 0 none, else the FillAddQ variant, for the host check
+  AddQ q;
+  int32_t xterm[256];
+  int64_t thr[257];
 };
 
 // One set per fused chain (up to kMaxTableChains; later chains use the
@@ -318,6 +327,8 @@ void ClaimTables(int chain, const TfLiteNode* owner) {
   ChainTables& t = g_tables[chain];
   for (Table* table : {&t.sd, &t.s, &t.b, &t.c, &t.a, &t.y}) {
     std::memset(table->ready, 0, sizeof(table->ready));
+    table->aux_ready = false;
+    table->kind = 0;
   }
   g_table_owner[chain] = owner;
 }
@@ -336,6 +347,114 @@ template <typename F>
 inline const int8_t* Row(Table& t, int32_t key, F f) {
   if (!t.ready[key + 128]) Fill(t, key, f);
   return t.v[key + 128];
+}
+
+// The AddSubS / SquaredDifferenceS tail: requantize the sum and clamp.
+inline int32_t AddQOut(int32_t raw, const AddQ& q) {
+  const int32_t v =
+      tflite::MultiplyByQuantizedMultiplierSmallerThanOneExp(raw, q.mo, q.so) +
+      q.out;
+  return std::min(q.hi, std::max(q.lo, v));
+}
+inline int32_t AddQIn1(int32_t x, const AddQ& q) {
+  return tflite::MultiplyByQuantizedMultiplierSmallerThanOneExp(
+      (q.in1 + x) * (1 << q.left), q.m1, q.s1);
+}
+inline int32_t AddQIn2(int32_t y, const AddQ& q) {
+  return tflite::MultiplyByQuantizedMultiplierSmallerThanOneExp(
+      (q.in2 + y) * (1 << q.left), q.m2, q.s2);
+}
+
+// thr[w + 128] = smallest raw in [dmin, dmax] with out(raw) >= w, or
+// dmax + 1 if none, for lo < w <= hi; out must be non-decreasing on
+// [dmin, dmax]. Consecutive thresholds are nearly evenly spaced, so each is
+// first guessed from the previous gap and moved a few steps until it is the
+// smallest raw reaching w; after 8 steps it falls back to binary search.
+template <typename F>
+void BuildThresholds(F out, int32_t lo, int32_t hi, int64_t dmin, int64_t dmax,
+                     int64_t* thr) {
+  int64_t prev = dmin, gap = -1;
+  for (int32_t w = lo + 1; w <= hi; ++w) {
+    // ge(r): r reaches w; dmax + 1 counts as reaching (the "none" result).
+    const auto ge = [&](int64_t r) {
+      return r > dmax || out(static_cast<int32_t>(r)) >= w;
+    };
+    int64_t p = prev;
+    bool found = false;
+    if (gap >= 0) {
+      p = std::min(prev + gap, dmax + 1);
+      int steps = 0;
+      while (steps < 8 && p > prev && ge(p - 1)) { --p; ++steps; }
+      while (steps < 8 && !ge(p)) { ++p; ++steps; }
+      found = ge(p) && (p == prev || !ge(p - 1));
+    }
+    if (!found) {
+      int64_t a = prev, b = dmax + 1;  // ge(b) holds
+      while (a < b) {
+        const int64_t mid = a + (b - a) / 2;
+        if (ge(mid)) b = mid; else a = mid + 1;
+      }
+      p = a;
+    }
+    thr[w + 128] = p;
+    if (w > lo + 1) gap = p - prev;
+    prev = p;
+  }
+}
+
+// Moves *w to the output for raw across thr (see BuildThresholds).
+inline int32_t StepThr(const int64_t* thr, int32_t lo, int32_t hi, int64_t raw,
+                       int32_t w) {
+  while (w > lo && raw < thr[w + 128]) --w;
+  while (w < hi && raw >= thr[w + 1 + 128]) ++w;
+  return w;
+}
+
+// Variants of the ADD-like ops a table can hold.
+enum AddQKind {
+  kSubKeyFirst = 1,  // AddSubS<-1>(key, x)
+  kAddKeySecond,     // AddSubS<+1>(x, key)
+  kSqDiffKeySecond,  // SquaredDifferenceS(x, key)
+};
+
+template <int kKind>
+inline int32_t AddQRaw(int32_t key_term, int32_t x_term) {
+  if (kKind == kSubKeyFirst) return key_term - x_term;
+  if (kKind == kAddKeySecond) return x_term + key_term;
+  const int32_t d = x_term - key_term;
+  return d * d;
+}
+
+// Same bytes as Fill with the direct function: AddQOut is non-decreasing in
+// the sum (positive output multiplier), so each output is found by moving
+// from the previous one across precomputed thresholds.
+template <int kKind>
+__attribute__((noinline)) void FillAddQ(Table& t, int32_t key, const AddQ& q) {
+  if (!t.aux_ready) {
+    for (int x = -128; x < 128; ++x) {
+      t.xterm[x + 128] = kKind == kSubKeyFirst ? AddQIn2(x, q) : AddQIn1(x, q);
+    }
+    BuildThresholds([&q](int32_t raw) { return AddQOut(raw, q); }, q.lo, q.hi,
+                    INT32_MIN, INT32_MAX, t.thr);
+    t.q = q;
+    t.kind = kKind;
+    t.aux_ready = true;
+  }
+  const int32_t key_term =
+      kKind == kSubKeyFirst ? AddQIn1(key, q) : AddQIn2(key, q);
+  int8_t* row = t.v[key + 128];
+  int32_t w = AddQOut(AddQRaw<kKind>(key_term, t.xterm[0]), q);
+  for (int i = 0; i < 256; ++i) {
+    w = StepThr(t.thr, q.lo, q.hi, AddQRaw<kKind>(key_term, t.xterm[i]), w);
+    row[i] = static_cast<int8_t>(w);
+  }
+  t.ready[key + 128] = true;
+}
+
+// FillAddQ only for a positive output multiplier; otherwise the direct fill.
+template <int kKind, typename F>
+inline void FillRowAddQ(Table& t, int32_t key, const AddQ& q, F f) {
+  if (q.mo > 0) FillAddQ<kKind>(t, key, q); else Fill(t, key, f);
 }
 
 // ---- Chain detection. ----
@@ -568,13 +687,36 @@ TfLiteStatus RunStats(TfLiteContext* context, const Chain& c, int chain) {
   for (int r = 0; r < c.rows; ++r) {
     const int8_t* row = x + r * depth;
     int32_t sum = 0;
-    for (int j = 0; j < depth; ++j) sum += row[j];
+    {
+      int32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+      int j = 0;
+      for (; j + 4 <= depth; j += 4) {
+        s0 += row[j];
+        s1 += row[j + 1];
+        s2 += row[j + 2];
+        s3 += row[j + 3];
+      }
+      for (; j < depth; ++j) s0 += row[j];
+      sum = s0 + s1 + s2 + s3;
+    }
     const int8_t mean = MeanOfRow(mean_x, sum, depth);
     m[r] = mean;
     int32_t sum_sq = 0;
     if (sd_table != nullptr) {
-      const int8_t* sq = Row(*sd_table, mean, sd_fn) + 128;
-      for (int j = 0; j < depth; ++j) sum_sq += sq[row[j]];
+      if (!sd_table->ready[mean + 128]) {
+        FillRowAddQ<kSqDiffKeySecond>(*sd_table, mean, sdq, sd_fn);
+      }
+      const int8_t* sq = sd_table->v[mean + 128] + 128;
+      int32_t q0 = 0, q1 = 0, q2 = 0, q3 = 0;
+      int j = 0;
+      for (; j + 4 <= depth; j += 4) {
+        q0 += sq[row[j]];
+        q1 += sq[row[j + 1]];
+        q2 += sq[row[j + 2]];
+        q3 += sq[row[j + 3]];
+      }
+      for (; j < depth; ++j) q0 += sq[row[j]];
+      sum_sq = q0 + q1 + q2 + q3;
     } else {
       for (int j = 0; j < depth; ++j) sum_sq += SquaredDifferenceS(row[j], mean, sdq);
     }
@@ -631,7 +773,11 @@ TfLiteStatus RunOutput(TfLiteContext* context, const Chain& c, int chain) {
   const auto a_fn = [q_a](int32_t k, int32_t v) { return MulS(v, k, q_a); };
   const auto y_fn = [q_y](int32_t k, int32_t v) { return AddSubS<+1>(v, k, q_y); };
   // beta is a per-chain constant: make its rows of c ready up front.
-  for (int j = 0; j < depth; ++j) Row(t.c, beta[j], c_fn);
+  for (int j = 0; j < depth; ++j) {
+    if (!t.c.ready[beta[j] + 128]) {
+      FillRowAddQ<kSubKeyFirst>(t.c, beta[j], q_c, c_fn);
+    }
+  }
   // Pass 1 depends only on the row's (rs, m). On the model about two thirds
   // of the rows repeat an earlier pair, so visit rows sorted by that pair
   // and redo pass 1 only when it changes. Rows are independent outputs.
@@ -657,17 +803,29 @@ TfLiteStatus RunOutput(TfLiteContext* context, const Chain& c, int chain) {
     for (int j = 0; j < depth; ++j) {
       const int8_t s = s_row[gamma[j]];
       const int8_t cc = t.c.v[beta[j] + 128][b_row[s] + 128];
-      g_col_s[j] = s;
-      g_col_c[j] = cc;
+      g_col_s[j] = static_cast<uint16_t>((s + 128) << 8);
+      g_col_c[j] = static_cast<uint16_t>((cc + 128) << 8);
       if (!t.a.ready[s + 128]) Fill(t.a, s, a_fn);
-      if (!t.y.ready[cc + 128]) Fill(t.y, cc, y_fn);
+      if (!t.y.ready[cc + 128]) FillRowAddQ<kAddKeySecond>(t.y, cc, q_y, y_fn);
     }
     }
   pass2:
     // Pass 2: two lookups per element, no checks.
-    for (int j = 0; j < depth; ++j) {
-      const int8_t a = t.a.v[g_col_s[j] + 128][row[j] + 128];
-      out[j] = t.y.v[g_col_c[j] + 128][a + 128];
+    {
+      const int8_t* const av = &t.a.v[0][128];
+      const int8_t* const yv = &t.y.v[0][128];
+      auto one = [&](int j) __attribute__((always_inline)) {
+        const int a = av[g_col_s[j] + row[j]];
+        out[j] = yv[g_col_c[j] + a];
+      };
+      int j = 0;
+      for (; j + 4 <= depth; j += 4) {
+        one(j);
+        one(j + 1);
+        one(j + 2);
+        one(j + 3);
+      }
+      for (; j < depth; ++j) one(j);
     }
   }
   return kTfLiteOk;
@@ -792,6 +950,29 @@ TfLiteRegistration WrapLayerNormMul(const TfLiteRegistration& original) {
 }
 TfLiteRegistration WrapLayerNormSub(const TfLiteRegistration& original) {
   return Wrap<kSub>(original);
+}
+
+long LayerNormTableCheck(long* entries) {
+  long bad = 0, n = 0;
+  for (int c = 0; c < kMaxTableChains; ++c) {
+    ChainTables& ct = g_tables[c];
+    for (Table* t : {&ct.sd, &ct.c, &ct.y}) {
+      if (t->kind == 0) continue;
+      for (int k = -128; k < 128; ++k) {
+        if (!t->ready[k + 128]) continue;
+        for (int x = -128; x < 128; ++x) {
+          int8_t want;
+          if (t->kind == kSubKeyFirst) want = AddSubS<-1>(k, x, t->q);
+          else if (t->kind == kAddKeySecond) want = AddSubS<+1>(x, k, t->q);
+          else want = SquaredDifferenceS(x, k, t->q);
+          bad += t->v[k + 128][x + 128] != want;
+          ++n;
+        }
+      }
+    }
+  }
+  if (entries != nullptr) *entries = n;
+  return bad;
 }
 
 void SetLayerNormFusionEnabled(bool enabled) {

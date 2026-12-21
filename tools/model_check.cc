@@ -175,6 +175,11 @@ int main(int argc, char** argv) {
   printf("add tables: %d nodes, %ld of %d entries differ from TFLM AddFunc\n",
          aaml::AddTableNodeCount(), bad_table, aaml::AddTableNodeCount() * 65536);
   failures += bad_table != 0;
+  long ln_entries = 0;
+  const long bad_ln_table = aaml::LayerNormTableCheck(&ln_entries);
+  printf("layernorm add/sub tables: %ld of %ld filled entries differ from TFLM\n",
+         bad_ln_table, ln_entries);
+  failures += bad_ln_table != 0 || ln_entries == 0;
   printf(failures ? "FAIL (%d)\n" : "PASS\n", failures);
   return failures ? 1 : 0;
 }
