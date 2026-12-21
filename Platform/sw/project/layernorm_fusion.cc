@@ -105,16 +105,23 @@ int g_stats_chain = -1;    // chain whose statistics its input ADD left there
 uint32_t g_row_order[kMaxRows];
 int8_t g_y[kMaxElements];  // output, when it cannot be written in place
 bool g_deferred = false;   // the running chain computes at kAddOut
-// Per-column state of the row being normalized (RunOutput). Table rows are
-// kept as byte offsets, (value + 128) * 256: 2 bytes a column, not a 4-byte
-// pointer, so the state takes less of the D-cache.
-int8_t g_col_s[kMaxElements];  // s
+// Per-column state of the row being normalized (RunOutput), four columns j to
+// j + 3 per word so that the loops move four bytes per load or store. "+128"
+// maps an int8 value to its table index.
+typedef uint32_t __attribute__((__may_alias__)) Word;
+constexpr uint32_t kEven = 0x00ff00ffu;  // bytes 0 and 2: columns j, j + 2
+constexpr uint32_t kFlip = 0x80808080u;  // adds 128 to each byte
+constexpr int kMaxWords = (kMaxElements + 3) / 4;
+Word g_gamma_w[kMaxWords];  // gamma + 128
+Word g_beta_w[kMaxWords];   // beta + 128
+Word g_s_w[kMaxWords];      // s + 128
+// Table positions for two columns each, one per 16-bit half: the table row in
+// the high byte, and 128 in the low byte, which is XORed with the int8 input.
 struct ColRows {
-  uint16_t a;  // row of the a table for s
-  uint16_t y;  // row of the y table for c
+  Word a02, a13;  // rows of the a table for s
+  Word y02, y13;  // rows of the y table for c
 };
-ColRows g_col[kMaxElements];
-uint16_t g_col_c_row[kMaxElements];  // row of the c table for beta
+ColRows g_col[kMaxWords];
 
 const TfLiteEvalTensor* Eval(TfLiteContext* context, int index) {
   return context->GetEvalTensor(context, index);
@@ -391,6 +398,7 @@ inline int8_t SquaredDifferenceS(int32_t x, int32_t y, const AddQ q) {
 struct Table {
   int8_t v[256][256];  // v[key + 128][x + 128]
   bool ready[256];
+  int ready_lo, ready_hi;  // ReadyRows: these rows are ready (none if lo > hi)
   // ADD/SUB/SquaredDifference tables only (FillAddQ): the rescaled x term
   // for every x, and thr[w + 128], the smallest pre-requant sum whose output
   // is >= w (lo < w <= hi). Both depend only on the node's parameters.
@@ -412,6 +420,8 @@ struct Table {
 struct ChainTables {
   bool mul_tried;  // s, b and a were offered to the NPU (FillMulTable)
   bool means_ready;
+  int8_t gamma_lo, gamma_hi;  // range of the constants, set with mul_tried
+  int8_t beta_lo, beta_hi;
   FastMean mean_x, mean_d;
   bool rs_ready[256];
   int8_t rs[256];  // RSQRT by v2 + 128
@@ -438,6 +448,8 @@ void ClaimTables(int chain, const TfLiteNode* owner) {
   std::memset(t.rs_ready, 0, sizeof(t.rs_ready));
   for (Table* table : {&t.sd, &t.s, &t.b, &t.c, &t.a, &t.y}) {
     std::memset(table->ready, 0, sizeof(table->ready));
+    table->ready_lo = 1;
+    table->ready_hi = 0;
     table->aux_ready = false;
     table->kind = 0;
   }
@@ -545,6 +557,24 @@ inline void FillRowAddQ(Table& t, int32_t key, const AddQ& q, F f) {
   if (q.mo <= 0 || !FillAddQ<kKind>(t, key, q)) Fill(t, key, f);
 }
 
+// Makes rows [lo, hi] of `t` ready. fill_row(key) fills one row.
+template <typename F>
+inline void ReadyRows(Table& t, int lo, int hi, F fill_row) {
+  // ready_lo..ready_hi is one run of ready rows, grown towards what is asked.
+  if (t.ready_lo > t.ready_hi) {
+    t.ready_lo = lo;
+    t.ready_hi = lo - 1;
+  }
+  while (t.ready_lo > lo) {
+    if (!t.ready[t.ready_lo - 1 + 128]) fill_row(t.ready_lo - 1);
+    --t.ready_lo;
+  }
+  while (t.ready_hi < hi) {
+    if (!t.ready[t.ready_hi + 1 + 128]) fill_row(t.ready_hi + 1);
+    ++t.ready_hi;
+  }
+}
+
 // Whole MUL table on the NPU: a MUL is a K = 1 matrix product with the same
 // requantization. key_offset and x_offset are the two inputs' offsets. If the
 // NPU cannot take it, rows are filled by the CPU on first use as before.
@@ -553,6 +583,8 @@ void FillMulTable(Table& t, int32_t key_offset, int32_t x_offset,
   if (NpuMulTableInt8(key_offset, x_offset, q.mult, q.shift, q.out, q.lo, q.hi,
                       t.v)) {
     std::memset(t.ready, true, sizeof(t.ready));
+    t.ready_lo = -128;
+    t.ready_hi = 127;
     t.mul = q;
     t.mul.in1 = key_offset;
     t.mul.in2 = x_offset;
@@ -829,11 +861,16 @@ inline void Stats::Row(int r, const int8_t* row, int32_t sum) const {
     const int8_t* sq = sd->v[mean + 128] + 128;
     int32_t q0 = 0, q1 = 0, q2 = 0, q3 = 0;
     int j = 0;
-    for (; j + 4 <= depth; j += 4) {
-      q0 += sq[row[j]];
-      q1 += sq[row[j + 1]];
-      q2 += sq[row[j + 2]];
-      q3 += sq[row[j + 3]];
+    if ((reinterpret_cast<uintptr_t>(row) & 3u) == 0) {
+      const int8_t* const sq_u = sq - 128;  // indexed by x + 128
+      const Word* w = reinterpret_cast<const Word*>(row);
+      for (; j + 4 <= depth; j += 4) {
+        const uint32_t v = *w++ ^ kFlip;
+        q0 += sq_u[v & 0xffu];
+        q1 += sq_u[(v >> 8) & 0xffu];
+        q2 += sq_u[(v >> 16) & 0xffu];
+        q3 += sq_u[v >> 24];
+      }
     }
     for (; j < depth; ++j) q0 += sq[row[j]];
     sum_sq = q0 + q1 + q2 + q3;
@@ -965,21 +1002,38 @@ TfLiteStatus RunOutput(TfLiteContext* context, const Chain& c, int chain,
   const auto y_fn = [q_y](int32_t k, int32_t v) { return AddSubS<+1>(v, k, q_y); };
   if (!t.mul_tried) {
     t.mul_tried = true;
+    t.gamma_lo = *std::min_element(gamma, gamma + depth);
+    t.gamma_hi = *std::max_element(gamma, gamma + depth);
+    t.beta_lo = *std::min_element(beta, beta + depth);
+    t.beta_hi = *std::max_element(beta, beta + depth);
     FillMulTable(t.s, q_s.in1, q_s.in2, q_s);
     FillMulTable(t.b, q_b.in1, q_b.in2, q_b);
     FillMulTable(t.a, q_a.in2, q_a.in1, q_a);  // key is MUL's second input
   }
-  // beta is a per-chain constant: make its rows of c ready up front.
-  for (int j = 0; j < depth; ++j) {
-    if (!t.c.ready[beta[j] + 128]) {
-      FillRowAddQ<kSubKeyFirst>(t.c, beta[j], q_c, c_fn);
-    }
-    g_col_c_row[j] = static_cast<uint16_t>((beta[j] + 128) << 8);
+  const auto fill_c = [&](int k) { FillRowAddQ<kSubKeyFirst>(t.c, k, q_c, c_fn); };
+  const auto fill_a = [&](int k) { Fill(t.a, k, a_fn); };
+  const auto fill_y = [&](int k) { FillRowAddQ<kAddKeySecond>(t.y, k, q_y, y_fn); };
+  ReadyRows(t.c, t.beta_lo, t.beta_hi, fill_c);
+  // The unused columns of the last word get valid values too.
+  const int words = (depth + 3) / 4;
+  std::memset(&g_gamma_w[words - 1], gamma[0], 4);
+  std::memset(&g_beta_w[words - 1], beta[0], 4);
+  std::memcpy(g_gamma_w, gamma, depth);
+  std::memcpy(g_beta_w, beta, depth);
+  for (int k = 0; k < words; ++k) {
+    g_gamma_w[k] ^= kFlip;
+    g_beta_w[k] ^= kFlip;
   }
-  // Entry [row 0][input 0] of each table.
-  const int8_t* const av = &t.a.v[0][128];
-  const int8_t* const yv = &t.y.v[0][128];
-  const int8_t* const cv = &t.c.v[0][128];
+  // The tables, indexed by (key + 128) << 8 | (x + 128).
+  const auto* const av = reinterpret_cast<const uint8_t*>(&t.a.v[0][0]);
+  const auto* const yv = reinterpret_cast<const uint8_t*>(&t.y.v[0][0]);
+  const auto* const cv = reinterpret_cast<const uint8_t*>(&t.c.v[0][0]);
+  // Looks up two columns, whose positions are the halves of p.
+  const auto two = [](const uint8_t* table, uint32_t p)
+      __attribute__((always_inline)) {
+    return static_cast<uint32_t>(table[p & 0xffffu]) |
+           static_cast<uint32_t>(table[p >> 16]) << 16;
+  };
   // Pass 1 depends only on the row's (rs, m). On the model about two thirds
   // of the rows repeat an earlier pair, so visit rows sorted by that pair
   // and redo pass 1 only when it changes; s depends on rs alone, so its part
@@ -991,6 +1045,7 @@ TfLiteStatus RunOutput(TfLiteContext* context, const Chain& c, int chain,
   }
   std::sort(g_row_order, g_row_order + rows);
   uint32_t last_key = ~0u;
+  int s_lo = 0, s_hi = 0;
   for (int i = 0; i < rows; ++i) {
     const int r = static_cast<int>(g_row_order[i] & 0xffffu);
     const uint32_t key = g_row_order[i] >> 16;
@@ -1002,39 +1057,69 @@ TfLiteStatus RunOutput(TfLiteContext* context, const Chain& c, int chain,
       // Pass 1a: s per column, and the row of a it selects.
       if ((key ^ last_key) >> 8) {
         const int8_t* const s_row = Row(t.s, rs_r, s_fn) + 128;
-        for (int j = 0; j < depth; ++j) {
-          const int s = s_row[gamma[j]];
-          if (__builtin_expect(!t.a.ready[s + 128], 0)) Fill(t.a, s, a_fn);
-          g_col_s[j] = static_cast<int8_t>(s);
-          g_col[j].a = static_cast<uint16_t>((s + 128) << 8);
+        // Every table row is monotonic, so the ends of the input range give
+        // the ends of the output range.
+        s_lo = std::min(s_row[t.gamma_lo], s_row[t.gamma_hi]);
+        s_hi = std::max(s_row[t.gamma_lo], s_row[t.gamma_hi]);
+        ReadyRows(t.a, s_lo, s_hi, fill_a);
+        const auto* const su = reinterpret_cast<const uint8_t*>(s_row - 128);
+        for (int k = 0; k < words; ++k) {
+          const uint32_t g = g_gamma_w[k];
+          const uint32_t v = (su[g & 0xffu] | su[(g >> 8) & 0xffu] << 8 |
+                              su[(g >> 16) & 0xffu] << 16 |
+                              static_cast<uint32_t>(su[g >> 24]) << 24) ^
+                             kFlip;
+          g_s_w[k] = v;
+          g_col[k].a02 = ((v & kEven) << 8) | (kFlip & kEven);
+          g_col[k].a13 = (v & ~kEven) | (kFlip & kEven);
         }
       }
       last_key = key;
       // Pass 1b: c per column, and the row of y it selects.
       const int8_t* const b_row = Row(t.b, m_r, b_fn) + 128;
-      for (int j = 0; j < depth; ++j) {
-        const int cc = cv[g_col_c_row[j] + b_row[g_col_s[j]]];
-        if (__builtin_expect(!t.y.ready[cc + 128], 0)) {
-          FillRowAddQ<kAddKeySecond>(t.y, cc, q_y, y_fn);
-        }
-        g_col[j].y = static_cast<uint16_t>((cc + 128) << 8);
+      const int b_lo = std::min(b_row[s_lo], b_row[s_hi]);
+      const int b_hi = std::max(b_row[s_lo], b_row[s_hi]);
+      ReadyRows(t.y, t.c.v[t.beta_lo + 128][b_hi + 128],
+                t.c.v[t.beta_hi + 128][b_lo + 128], fill_y);
+      const auto* const bu = reinterpret_cast<const uint8_t*>(b_row - 128);
+      for (int k = 0; k < words; ++k) {
+        const uint32_t v = g_s_w[k], beta4 = g_beta_w[k];
+        const uint32_t b02 = bu[v & 0xffu] | bu[(v >> 16) & 0xffu] << 16;
+        const uint32_t b13 = bu[(v >> 8) & 0xffu] | bu[v >> 24] << 16;
+        const uint32_t c02 = two(cv, (((beta4 & kEven) << 8) |
+                                      (kFlip & kEven)) ^ b02);
+        const uint32_t c13 = two(cv, ((beta4 & ~kEven) |
+                                      (kFlip & kEven)) ^ b13);
+        g_col[k].y02 = (c02 << 8) ^ kFlip;
+        g_col[k].y13 = (c13 << 8) ^ kFlip;
       }
     }
     // Pass 2: two lookups per element, no checks.
-    const ColRows* col = g_col;
     int j = 0;
-    for (; j + 4 <= depth; j += 4) {
-      const int a0 = av[col[0].a + row[0]], a1 = av[col[1].a + row[1]];
-      const int a2 = av[col[2].a + row[2]], a3 = av[col[3].a + row[3]];
-      out[0] = yv[col[0].y + a0];
-      out[1] = yv[col[1].y + a1];
-      out[2] = yv[col[2].y + a2];
-      out[3] = yv[col[3].y + a3];
-      col += 4;
-      row += 4;
-      out += 4;
+    if (((reinterpret_cast<uintptr_t>(row) | reinterpret_cast<uintptr_t>(out)) &
+         3u) == 0) {
+      const ColRows* col = g_col;
+      const ColRows* const end = g_col + depth / 4;
+      const Word* xw = reinterpret_cast<const Word*>(row);
+      Word* ow = reinterpret_cast<Word*>(out);
+      for (; col != end; ++col) {
+        const uint32_t v = *xw++;
+        const uint32_t a02 = two(av, col->a02 ^ (v & kEven));
+        const uint32_t a13 = two(av, col->a13 ^ ((v >> 8) & kEven));
+        const uint32_t y02 = two(yv, col->y02 ^ a02);
+        const uint32_t y13 = two(yv, col->y13 ^ a13);
+        *ow++ = y02 | y13 << 8;
+      }
+      j = depth & ~3;
     }
-    for (; j < depth; ++j, ++col) *out++ = yv[col->y + av[col->a + *row++]];
+    for (; j < depth; ++j) {
+      const ColRows& col = g_col[j / 4];
+      const int shift = (j & 2) * 8;
+      const uint32_t a_at = ((j & 1) ? col.a13 : col.a02) >> shift & 0xffffu;
+      const uint32_t y_at = ((j & 1) ? col.y13 : col.y02) >> shift & 0xffffu;
+      out[j] = static_cast<int8_t>(
+          yv[y_at ^ av[a_at ^ static_cast<uint8_t>(row[j])]]);
+    }
   }
   return kTfLiteOk;
 }

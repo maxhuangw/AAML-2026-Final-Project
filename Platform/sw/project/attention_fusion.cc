@@ -199,74 +199,65 @@ __attribute__((noinline)) int32_t RowEntry(const ExpTable& t, int k,
   return e;
 }
 
-// row_in(r, &max) returns row r of the softmax input and its largest value;
-// it is called once per row, before row r of out is written. Rows of out start
-// out_stride bytes apart; bytes past depth are set to 0.
-template <typename RowIn>
-void SoftmaxRowsT(const ExpTable& t, RowIn row_in, int8_t* out, int rows,
-                  int depth, int out_stride) {
+// Softmax of one row x of `depth` bytes whose largest value is max_in_row,
+// into y; bytes from depth to out_stride are set to 0.
+void SoftmaxRow(const ExpTable& t, const int8_t* x, int max_in_row, int8_t* y,
+                int depth, int out_stride) {
   const int depth4 = depth & ~3;
-  for (int r = 0; r < rows; ++r) {
-    int max_in_row;
-    const int8_t* x = row_in(r, &max_in_row);
-    int8_t* y = out + r * out_stride;
-    int c = 0;
-    const int base = 255 - max_in_row;  // table index = x + base
+  int c = 0;
+  const int base = 255 - max_in_row;  // table index = x + base
 
-    // FixedPointAccum raw; the reference adds without saturation (the
-    // int32 adds wrap the same way in any order).
-    const int32_t* acc = t.accum + base;
-    int32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
-    for (c = 0; c < depth4; c += 4) {
-      s0 += acc[x[c]];
-      s1 += acc[x[c + 1]];
-      s2 += acc[x[c + 2]];
-      s3 += acc[x[c + 3]];
-    }
-    for (; c < depth; ++c) s0 += acc[x[c]];
-    const int32_t sum = static_cast<int32_t>(
-        static_cast<uint32_t>(s0) + static_cast<uint32_t>(s1) +
-        static_cast<uint32_t>(s2) + static_cast<uint32_t>(s3));
-
-    int num_bits_over_unit;
-    const int32_t shifted_scale = tflite::GetReciprocal(
-        sum, kAccumulationIntegerBits, &num_bits_over_unit);
-    const int out_shift = num_bits_over_unit + 31 - 8;
-
-    if (++g_row_tag >= (1 << 23)) {
-      std::memset(g_row_ent, 0, sizeof(g_row_ent));
-      g_row_tag = 1;
-    }
-    const int32_t tag = g_row_tag;
-    const int32_t* ent = g_row_ent + base;
-    auto one = [&](int k) __attribute__((always_inline)) {
-      int32_t e = ent[x[k]];
-      if (__builtin_expect((e >> 8) != tag, 0)) {
-        e = RowEntry(t, x[k] + base, shifted_scale, out_shift, tag);
-      }
-      y[k] = static_cast<int8_t>(e);
-    };
-    for (c = 0; c < depth4; c += 4) {
-      one(c);
-      one(c + 1);
-      one(c + 2);
-      one(c + 3);
-    }
-    for (; c < depth; ++c) one(c);
-    for (; c < out_stride; ++c) y[c] = 0;
+  // FixedPointAccum raw; the reference adds without saturation (the
+  // int32 adds wrap the same way in any order).
+  const int32_t* acc = t.accum + base;
+  int32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+  for (c = 0; c < depth4; c += 4) {
+    s0 += acc[x[c]];
+    s1 += acc[x[c + 1]];
+    s2 += acc[x[c + 2]];
+    s3 += acc[x[c + 3]];
   }
+  for (; c < depth; ++c) s0 += acc[x[c]];
+  const int32_t sum = static_cast<int32_t>(
+      static_cast<uint32_t>(s0) + static_cast<uint32_t>(s1) +
+      static_cast<uint32_t>(s2) + static_cast<uint32_t>(s3));
+
+  int num_bits_over_unit;
+  const int32_t shifted_scale = tflite::GetReciprocal(
+      sum, kAccumulationIntegerBits, &num_bits_over_unit);
+  const int out_shift = num_bits_over_unit + 31 - 8;
+
+  if (++g_row_tag >= (1 << 23)) {
+    std::memset(g_row_ent, 0, sizeof(g_row_ent));
+    g_row_tag = 1;
+  }
+  const int32_t tag = g_row_tag;
+  const int32_t* ent = g_row_ent + base;
+  auto one = [&](int k) __attribute__((always_inline)) {
+    int32_t e = ent[x[k]];
+    if (__builtin_expect((e >> 8) != tag, 0)) {
+      e = RowEntry(t, x[k] + base, shifted_scale, out_shift, tag);
+    }
+    y[k] = static_cast<int8_t>(e);
+  };
+  for (c = 0; c < depth4; c += 4) {
+    one(c);
+    one(c + 1);
+    one(c + 2);
+    one(c + 3);
+  }
+  for (; c < depth; ++c) one(c);
+  for (; c < out_stride; ++c) y[c] = 0;
 }
 
 void SoftmaxRows(const ExpTable& t, const int8_t* in, int8_t* out, int rows,
                  int depth) {
-  const auto row_in = [in, depth](int r, int* max) {
+  for (int r = 0; r < rows; ++r) {
     const int8_t* x = in + r * depth;
     int m = -128;
     for (int c = 0; c < depth; ++c) m = std::max<int>(m, x[c]);
-    *max = m;
-    return x;
-  };
-  SoftmaxRowsT(t, row_in, out, rows, depth, depth);
+    SoftmaxRow(t, x, m, out + r * depth, depth, depth);
+  }
 }
 
 // The exp table, rows and depth for a softmax node this file handles, or
@@ -415,6 +406,11 @@ const int8_t* g_scores = nullptr;
 int g_scores_n = 0, g_scores_depth = 0, g_scores_stride = 0;
 bool g_scores_pending = false;
 int8_t g_score_row[kMaxDepth];
+// The one table every mask column uses, or nullptr if they differ.
+const int8_t* g_one_lut = nullptr;
+// Every column's table gives the same output for all scores, so no score can
+// change the softmax.
+bool g_scores_unused = false;
 
 // Row r of t3: the scores row through each column's table. Also returns the
 // row's largest value, which the softmax needs first.
@@ -445,6 +441,101 @@ inline const int8_t* ScoreRow(int r, int* max) {
   *max = m;
   return g_score_row;
 }
+
+typedef uint32_t __attribute__((__may_alias__)) Word;
+
+// Whether lo <= x[c] <= hi for every c in [0, n); x is 4-byte aligned.
+//
+// Four elements per step. Flipping each byte's top bit adds 128, giving
+// unsigned v; in a 16-bit lane, bit 8 of v + (256 - lo) is set when v >= lo,
+// and bit 8 of (256 + hi) - v when v <= hi.
+bool AllInRange(const int8_t* x, int n, int lo, int hi) {
+  constexpr uint32_t kEven = 0x00ff00ffu, kFlip = 0x80808080u;
+  constexpr uint32_t kBit8 = 0x01000100u, kLanes = 0x00010001u;
+  const uint32_t add_lo = static_cast<uint32_t>(256 - (lo + 128)) * kLanes;
+  const uint32_t from_hi = static_cast<uint32_t>(256 + (hi + 128)) * kLanes;
+  const Word* w = reinterpret_cast<const Word*>(x);
+  const Word* const end = w + n / 4;
+  while (w != end) {
+    const uint32_t v = *w++ ^ kFlip;
+    const uint32_t even = v & kEven, odd = (v >> 8) & kEven;
+    const uint32_t ok = (even + add_lo) & (from_hi - even) & (odd + add_lo) &
+                        (from_hi - odd);
+    if ((ok & kBit8) != kBit8) return false;
+  }
+  for (int c = n & ~3; c < n; ++c) {
+    if (x[c] < lo || x[c] > hi) return false;
+  }
+  return true;
+}
+
+// The softmax of the pending scores, row by row. A row whose t3 values are all
+// equal has an output that depends on that one value only, so it is computed
+// once and copied. In this model the mask ADD has such a coarse output scale
+// that this is nearly every row.
+class PendingSoftmax {
+ public:
+  PendingSoftmax(const ExpTable& t, int8_t* out) : t_(t), out_(out) {}
+
+  void Run() {
+    const int depth = g_scores_depth, stride = g_scores_stride;
+    const int rows = g_scores_n / depth;
+    if (g_scores_unused) {
+      // The first row's t3 is every row's t3, whatever the scores are.
+      int max;
+      const int8_t* t3 = ScoreRow(0, &max);
+      SoftmaxRow(t_, t3, max, g_flat_row, depth, stride);
+      for (int r = 0; r < rows; ++r) CopyFlatRow(r);
+      return;
+    }
+    const bool flat_check =
+        g_one_lut != nullptr &&
+        ((reinterpret_cast<uintptr_t>(g_scores) | stride) & 3u) == 0;
+    for (int r = 0; r < rows; ++r) {
+      // Row r of the scores is read before row r of the output is written.
+      if (flat_check && FlatRow(g_scores + r * stride, depth, stride)) {
+        CopyFlatRow(r);
+        continue;
+      }
+      int max;
+      const int8_t* t3 = ScoreRow(r, &max);
+      SoftmaxRow(t_, t3, max, out_ + r * stride, depth, stride);
+    }
+  }
+
+ private:
+  // True if all of row x maps to one t3 value; g_flat_row is then its softmax.
+  bool FlatRow(const int8_t* x, int depth, int stride) {
+    const int first = x[0];
+    if (first < lo_ || first > hi_) {
+      // The scores around x[0] that share its t3 value.
+      const int8_t v = g_one_lut[first];
+      lo_ = hi_ = first;
+      while (lo_ > -128 && g_one_lut[lo_ - 1] == v) --lo_;
+      while (hi_ < 127 && g_one_lut[hi_ + 1] == v) ++hi_;
+      flat_ready_ = false;
+    }
+    if (!AllInRange(x, depth, lo_, hi_)) return false;
+    if (!flat_ready_) {
+      const int8_t v = g_one_lut[first];
+      std::memset(g_score_row, v, depth);
+      SoftmaxRow(t_, g_score_row, v, g_flat_row, depth, stride);
+      flat_ready_ = true;
+    }
+    return true;
+  }
+
+  void CopyFlatRow(int r) {
+    std::memcpy(out_ + r * g_scores_stride, g_flat_row, g_scores_stride);
+  }
+
+  alignas(4) static int8_t g_flat_row[kMaxDepth + 4];
+  const ExpTable& t_;
+  int8_t* out_;
+  int lo_ = 1, hi_ = 0;  // empty range: nothing known yet
+  bool flat_ready_ = false;
+};
+alignas(4) int8_t PendingSoftmax::g_flat_row[kMaxDepth + 4];
 
 // t3 written out in full, for the paths that need it as a buffer.
 void MaterializeScores() {
@@ -512,7 +603,17 @@ TfLiteStatus RunScores(TfLiteContext* context, const Chain& c) {
   if (per_column) {
     // Mask repeats every `depth` elements: one table pointer per column.
     if (depth <= 0 || depth > kMaxDepth || n % depth != 0) return kTfLiteError;
-    for (int col = 0; col < depth; ++col) g_col_lut[col] = lut_for(mk[col]);
+    g_one_lut = lut_for(mk[0]);
+    for (int col = 0; col < depth; ++col) {
+      g_col_lut[col] = lut_for(mk[col]);
+      if (g_col_lut[col] != g_one_lut) g_one_lut = nullptr;
+    }
+    g_scores_unused = true;
+    for (int v = 0; v < 256; ++v) {
+      if (!g_lut_ready[v]) continue;
+      const int8_t* const lut = g_lut[v];
+      for (int x = 1; x < 256; ++x) g_scores_unused &= lut[x] == lut[0];
+    }
     // The lookups themselves run row by row inside the softmax (RunProb).
     g_scores = s;
     g_scores_n = n;
@@ -586,8 +687,7 @@ TfLiteStatus Invoke(Kind kind, TfLiteContext* context, TfLiteNode* node) {
         if (t != nullptr && safe && depth == g_scores_depth &&
             rows * depth == n) {
           g_scores_pending = false;
-          SoftmaxRowsT(*t, [](int r, int* max) { return ScoreRow(r, max); },
-                       out, rows, depth, g_scores_stride);
+          PendingSoftmax(*t, out).Run();
           TraceSoftmax(context, node, g_scores_stride);
           return kTfLiteOk;
         }
