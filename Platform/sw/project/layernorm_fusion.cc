@@ -1133,6 +1133,14 @@ TfLiteStatus RunOutput(TfLiteContext* context, const Chain& c, int chain,
     return static_cast<uint32_t>(table[p & 0xffffu]) |
            static_cast<uint32_t>(table[p >> 16]) << 16;
   };
+  const auto output_word = [&](const ColRows& col, uint32_t v)
+      __attribute__((always_inline)) {
+    const uint32_t a02 = two(av, col.a02 ^ (v & kEven));
+    const uint32_t a13 = two(av, col.a13 ^ ((v >> 8) & kEven));
+    const uint32_t y02 = two(yv, col.y02 ^ a02);
+    const uint32_t y13 = two(yv, col.y13 ^ a13);
+    return y02 | y13 << 8;
+  };
   // Pass 1 depends only on the row's (rs, m). On the model about two thirds
   // of the rows repeat an earlier pair, so visit rows sorted by that pair
   // and redo pass 1 only when it changes; s depends on rs alone, so its part
@@ -1201,14 +1209,24 @@ TfLiteStatus RunOutput(TfLiteContext* context, const Chain& c, int chain,
       const ColRows* const end = g_col + depth / 4;
       const Word* xw = reinterpret_cast<const Word*>(row);
       Word* ow = reinterpret_cast<Word*>(out);
-      for (; col != end; ++col) {
-        const uint32_t v = *xw++;
-        const uint32_t a02 = two(av, col->a02 ^ (v & kEven));
-        const uint32_t a13 = two(av, col->a13 ^ ((v >> 8) & kEven));
-        const uint32_t y02 = two(yv, col->y02 ^ a02);
-        const uint32_t y13 = two(yv, col->y13 ^ a13);
-        *ow++ = y02 | y13 << 8;
+      // Adjacent rows with the same (rs, m) use the same column indices.
+      // Read those indices once for both rows. Depth aligned to a word
+      // also guarantees the second row is aligned and has no byte tail.
+      if ((depth & 3) == 0 && i + 1 < rows &&
+          (g_row_order[i + 1] >> 16) == key) {
+        const int next = static_cast<int>(g_row_order[++i] & 0xffffu);
+        const auto* next_x = reinterpret_cast<const Word*>(x + next * depth);
+        auto* next_y = reinterpret_cast<Word*>(y_out + next * depth);
+        for (; col != end; ++col) {
+          const ColRows indices = *col;
+          const uint32_t y0 = output_word(indices, *xw++);
+          const uint32_t y1 = output_word(indices, *next_x++);
+          *ow++ = y0;
+          *next_y++ = y1;
+        }
+        continue;
       }
+      for (; col != end; ++col) *ow++ = output_word(*col, *xw++);
       j = depth & ~3;
     }
     for (; j < depth; ++j) {
