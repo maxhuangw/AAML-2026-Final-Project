@@ -165,12 +165,29 @@ int main(int argc, char** argv) {
     }
 
     long ln_bytes = 0, sm_bytes = 0;
-    // The final LayerNorm only produces token zero on the optimized path.
-    const bool cls_only = ref.ln.size() == kLayerNorms &&
-                          got.ln.size() == kLayerNorms &&
-                          ref.ln.back().size() == 125 * 512 &&
-                          got.ln.back().size() == 512;
-    if (cls_only) ref.ln.back().resize(512);
+    // Both LayerNorms in the final encoder now only produce token zero.
+    bool cls_only = ref.ln.size() == kLayerNorms && got.ln.size() == kLayerNorms;
+    if (cls_only) {
+      for (int i = kLayerNorms - 2; i < kLayerNorms; ++i) {
+        const bool row_only = ref.ln[i].size() == 125 * 512 && got.ln[i].size() == 512;
+        if (row_only) ref.ln[i].resize(512);
+        cls_only &= row_only;
+      }
+    }
+    if (g_trace_softmax && ref.sm.size() == kSoftmaxes &&
+        got.sm.size() == kSoftmaxes) {
+      auto& last = ref.sm.back();
+      const bool row_only = last.size() == 8 * 125 * 125 &&
+                            got.sm.back().size() == 8 * 125;
+      if (row_only) {
+        // Keep each head's first query row, in head order.
+        for (int h = 1; h < 8; ++h) {
+          memcpy(last.data() + h * 125, last.data() + h * 125 * 125, 125);
+        }
+        last.resize(8 * 125);
+      }
+      cls_only &= row_only;
+    }
     const int bad_ln = Compare(ref.ln, got.ln, &ln_bytes);
     const int bad_sm = Compare(ref.sm, got.sm, &sm_bytes);
     const bool out_ok = got.out == ref.out;
@@ -182,7 +199,7 @@ int main(int argc, char** argv) {
            k, k < samples ? "public" : "random", aaml::LayerNormFusedChainCount(), bad_ln,
            ln_bytes, aaml::AttentionFusedChainCount(), bad_sm, sm_bytes,
            out_ok ? "same" : "DIFF");
-    if (!cls_only) printf("case %d: expected final LayerNorm to write one token\n", k);
+    if (!cls_only) printf("case %d: expected last encoder attention and LayerNorms to write only token zero\n", k);
     failures += bad_ln + bad_sm + !out_ok + !counts_ok + !cls_only;
   }
   printf("attention layers whose scores are not computed: %d\n",

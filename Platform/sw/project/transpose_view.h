@@ -71,6 +71,8 @@ const AttentionBlock* AttentionBlockOf(int tensor);
 // Graph-verified FFN and LayerNorm whose only live token is token zero.
 struct ClsTail {
   int expand, project, residual, normalized;
+  int attention_output, attention_residual, attention_normalized;
+  int attention_query;  // projection with a planned head-split view
 };
 void RecordClsTail(const tflite::Model* model);
 const ClsTail& GetClsTail();

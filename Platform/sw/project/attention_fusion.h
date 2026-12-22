@@ -53,6 +53,8 @@ bool AttentionOutputUnused(TfLiteContext* context, int tensor);
 // the same row. P x V then writes the first token only, and the projection
 // reads only that one but writes every row.
 bool AttentionRowsEqual(TfLiteContext* context, int tensor);
+// The final encoder only needs query row zero, per head, and output token zero.
+bool AttentionClsOnly(TfLiteContext* context, int tensor);
 
 // Host test hooks. Disabled: every op runs its original kernel.
 void SetAttentionFusionEnabled(bool enabled);

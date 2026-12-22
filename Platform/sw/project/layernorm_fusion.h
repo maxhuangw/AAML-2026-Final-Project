@@ -34,6 +34,8 @@ namespace aaml {
 
 // True for the two FFN outputs that feed a matched token-zero-only tail.
 bool ClsOnlyFullyConnected(TfLiteContext* context, int output_tensor);
+// Both LayerNorm chains must match before attention may omit other tokens.
+bool ClsAttentionTailReady(TfLiteContext* context);
 
 TfLiteRegistration WrapLayerNormMean(const TfLiteRegistration& original);
 TfLiteRegistration WrapLayerNormSquaredDifference(

@@ -596,7 +596,8 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
     TF_LITE_ENSURE(context, op_data->quantization != nullptr && !adj_x);
     EvalHeadwise(*op_data, *lhs, lhs_layout, *rhs, rhs_interleaved, adj_y,
                  output, output_layout,
-                 aaml::AttentionRowsEqual(context, output_index));
+                 aaml::AttentionClsOnly(context, output_index) ||
+                     aaml::AttentionRowsEqual(context, output_index));
     return kTfLiteOk;
   }
 

@@ -7,6 +7,7 @@
 #include <limits>
 
 #include "add_table.h"
+#include "attention_fusion.h"
 #include "npu_gemm.h"
 #include "requant_thresholds.h"
 #include "transpose_view.h"
@@ -97,6 +98,8 @@ Chain g_chains[kMaxEntries / kRoles];
 int g_chain_count = 0;
 int g_cls_chain = -1;
 Chain g_cls_row;
+int g_cls_attention_chain = -1;
+Chain g_cls_attention_row;
 int g_cursor = 0;
 
 // State handed from one op of the running chain to the next.
@@ -767,6 +770,7 @@ void Resolve(TfLiteContext* context) {
   g_resolved = true;
   g_chain_count = 0;
   g_cls_chain = -1;
+  g_cls_attention_chain = -1;
   const ClsTail& tail = GetClsTail();
   for (int i = 0; i < g_entry_count; ++i) {
     g_entries[i].chain = -1;
@@ -790,18 +794,22 @@ void Resolve(TfLiteContext* context) {
     const int producer = ProducerOf(g_entries[c.entry[kMeanX]].in0);
     if (producer >= 0 && g_entries[producer].kind == kAdd) {
       g_entries[producer].feeds = k;
-      if (g_entries[producer].out == tail.residual &&
-          g_entries[c.entry[kAddOut]].out == tail.normalized &&
-          c.rows == 125 && c.depth == 512 && k < kMaxTableChains &&
+      const int normalized = g_entries[c.entry[kAddOut]].out;
+      const int residual = g_entries[producer].out;
+      const bool final = residual == tail.residual && normalized == tail.normalized;
+      const bool attention = residual == tail.attention_residual &&
+                             normalized == tail.attention_normalized;
+      if ((final || attention) && c.rows == 125 && c.depth == 512 && k < kMaxTableChains &&
           producer + 1 == c.entry[kMeanX]) {
         bool consecutive = true;
         for (int role = 1; role < kRoles; ++role) {
           consecutive &= c.entry[role] == c.entry[kMeanX] + role;
         }
         if (consecutive) {
-          g_cls_chain = k;
-          g_cls_row = c;
-          g_cls_row.rows = 1;
+          (final ? g_cls_chain : g_cls_attention_chain) = k;
+          Chain& row = final ? g_cls_row : g_cls_attention_row;
+          row = c;
+          row.rows = 1;
         }
       }
     }
@@ -922,13 +930,19 @@ void RunStats(TfLiteContext* context, const Chain& c, int chain) {
   }
 }
 
+bool ClsOnlyChain(TfLiteContext* context, int chain) {
+  return chain == g_cls_chain ||
+         (chain == g_cls_attention_chain &&
+          AttentionClsOnly(context, GetClsTail().attention_output));
+}
+
 // The ADD that produces a chain's x: computes x and, row by row, the chain's
 // statistics. They wait in g_m and g_v2 for the chain's first MEAN. False if
 // the ADD must run normally.
 bool RunAddWithStats(TfLiteContext* context, TfLiteNode* node, int chain) {
   const Chain& c = g_chains[chain];
   const Stats stats(context, c, chain);
-  const bool cls_only = chain == g_cls_chain;
+  const bool cls_only = ClsOnlyChain(context, chain);
   const auto record_stats = [](void* arg, int r, const int8_t* row, int32_t sum) {
     static_cast<const Stats*>(arg)->Row(r, row, sum);
   };
@@ -1231,8 +1245,10 @@ TfLiteStatus Invoke(Kind kind, TfLiteContext* context, TfLiteNode* node) {
     }
     return status;
   }
-  const bool cls_only = e->chain == g_cls_chain;
-  const Chain& c = cls_only ? g_cls_row : g_chains[e->chain];
+  const bool cls_only = ClsOnlyChain(context, e->chain);
+  const Chain& c = !cls_only ? g_chains[e->chain]
+                            : e->chain == g_cls_chain ? g_cls_row
+                                                       : g_cls_attention_row;
   // Each role must follow the previous one of the same chain.
   const bool starts = e->role == kMeanX;
   if (!starts && (g_active_chain != e->chain || g_stage != e->role - 1)) {
@@ -1433,6 +1449,12 @@ bool ClsOnlyFullyConnected(TfLiteContext* context, int output_tensor) {
   }
   if (!g_resolved) Resolve(context);
   return g_cls_chain >= 0;
+}
+
+bool ClsAttentionTailReady(TfLiteContext* context) {
+  if (!g_enabled) return false;
+  if (!g_resolved) Resolve(context);
+  return g_cls_chain >= 0 && g_cls_attention_chain >= 0;
 }
 
 void SetLayerNormFusionEnabled(bool enabled) {

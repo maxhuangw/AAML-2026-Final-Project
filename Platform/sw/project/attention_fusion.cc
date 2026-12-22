@@ -13,6 +13,7 @@
 #include "tensorflow/lite/micro/kernels/mul.h"
 #include "tensorflow/lite/micro/micro_context.h"
 #include "transpose_view.h"
+#include "layernorm_fusion.h"
 
 namespace aaml {
 namespace {
@@ -543,7 +544,7 @@ class PendingSoftmax {
     const bool flat_check =
         g_one_lut != nullptr &&
         ((reinterpret_cast<uintptr_t>(g_scores) | stride) & 3u) == 0;
-    for (int r = 0; r < rows; ++r) {
+    for (int r = 0; r < rows; r += row_step_) {
       // Row r of the scores is read before row r of the output is written.
       if (flat_check && FlatRow(g_scores + r * stride, depth, stride)) {
         CopyFlatRow(r);
@@ -683,15 +684,18 @@ TfLiteStatus SoftmaxOriginalOrFast(TfLiteContext* context, TfLiteNode* node,
   return g_original[kSoftmax].invoke(context, node);
 }
 
-void TraceSoftmax(TfLiteContext* context, TfLiteNode* node, int stride = 0) {
+void TraceSoftmax(TfLiteContext* context, TfLiteNode* node, int stride = 0,
+                  int row_step = 1) {
   if (g_trace == nullptr) return;
   const TfLiteEvalTensor* out = tflite::micro::GetEvalOutput(context, node, 0);
   const int depth = out->dims->data[out->dims->size - 1];
-  if (stride > depth) {
-    for (int r = 0; r * depth < FlatSize(out); ++r) {
-      std::memcpy(g_t3 + r * depth, out->data.int8 + r * stride, depth);
+  if (stride > depth || row_step > 1) {
+    int size = 0;
+    for (int r = 0; r * depth < FlatSize(out); r += row_step) {
+      std::memcpy(g_t3 + size, out->data.int8 + r * stride, depth);
+      size += depth;
     }
-    g_trace(g_softmax_seen++, g_t3, FlatSize(out));
+    g_trace(g_softmax_seen++, g_t3, size);
     return;
   }
   g_trace(g_softmax_seen++, out->data.int8, FlatSize(out));
@@ -740,11 +744,13 @@ TfLiteStatus Invoke(Kind kind, TfLiteContext* context, TfLiteNode* node) {
           // P x V may need only the first row of each head.
           const TfLiteIntArray* dims = Eval(context, e->out)->dims;
           const AttentionBlock* block = AttentionBlockOf(e->out);
-          const bool one_row = g_trace == nullptr && block != nullptr &&
-                               AttentionRowsEqual(context, block->context);
-          PendingSoftmax(*t, out, one_row ? dims->data[dims->size - 2] : 1)
-              .Run();
-          TraceSoftmax(context, node, g_scores_stride);
+          const bool cls_only = AttentionClsOnly(context, e->out);
+          const bool one_row = cls_only ||
+              (g_trace == nullptr && block != nullptr &&
+               AttentionRowsEqual(context, block->context));
+          const int row_step = one_row ? dims->data[dims->size - 2] : 1;
+          PendingSoftmax(*t, out, row_step).Run();
+          TraceSoftmax(context, node, g_scores_stride, row_step);
           return kTfLiteOk;
         }
         // ChainIsPadded has checked the same conditions, and the reader of
@@ -880,6 +886,22 @@ bool AttentionRowsEqual(TfLiteContext* context, int tensor) {
   const TfLiteEvalTensor* probs = Eval(context, b->probs);
   const TfLiteEvalTensor* mask = Eval(context, g_entries[c->entry[kMask]].in1);
   return FlatSize(mask) == probs->dims->data[probs->dims->size - 1];
+}
+
+bool AttentionClsOnly(TfLiteContext* context, int tensor) {
+  const ClsTail& tail = GetClsTail();
+  const int output = tail.attention_output;
+  if (!g_enabled || tensor < 0 || output < 0) return false;
+  const AttentionBlock* b = AttentionBlockOf(tensor);
+  if (!b || b->output != output ||
+      (tensor != tail.attention_query && tensor != b->scores && tensor != b->probs &&
+       tensor != b->context && tensor != b->output) ||
+      !OutputIsInterleaved(b->context) || !ClsAttentionTailReady(context)) {
+    return false;
+  }
+  // Padded score and probability rows guarantee the fused softmax path and
+  // the strided BMM kernels. Their head strides still span all 125 rows.
+  return AttentionTensorIsPadded(context, b->scores);
 }
 
 void SetAttentionFusionEnabled(bool enabled) {

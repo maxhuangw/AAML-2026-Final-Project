@@ -20,7 +20,7 @@ constexpr int kMaxBlocks = 32;
 AttentionBlock g_blocks[kMaxBlocks];
 int g_block_count = 0;
 bool g_enabled = true;
-ClsTail g_cls_tail = {-1, -1, -1, -1};
+ClsTail g_cls_tail = {-1, -1, -1, -1, -1, -1, -1, -1};
 
 struct Graph {
   const tflite::Model* model;
@@ -120,13 +120,17 @@ bool IsTokenFc(const Graph& g, int op_index, int tokens) {
   const auto* x = input->shape();
   const auto* y = output->shape();
   const auto* w = weight->shape();
+  const auto has_tokens = [tokens](const flatbuffers::Vector<int32_t>* dims) {
+    return dims && ((dims->size() == 2 && dims->Get(0) == tokens) ||
+                    (dims->size() == 3 && dims->Get(0) == 1 &&
+                     dims->Get(1) == tokens));
+  };
   return input->type() == tflite::TensorType_INT8 &&
          output->type() == tflite::TensorType_INT8 &&
          weight->type() == tflite::TensorType_INT8 &&
-         x && x->size() == 3 && x->Get(0) == 1 && x->Get(1) == tokens &&
-         y && y->size() == 3 && y->Get(0) == 1 && y->Get(1) == tokens &&
-         w && w->size() == 2 && w->Get(1) == x->Get(2) &&
-         w->Get(0) == y->Get(2);
+         has_tokens(x) && has_tokens(y) && w && w->size() == 2 &&
+         w->Get(1) == x->Get(x->size() - 1) &&
+         w->Get(0) == y->Get(y->size() - 1);
 }
 
 bool IsClsSlice(const Graph& g, const tflite::Operator* op) {
@@ -226,47 +230,46 @@ void FindOutputSide(const Graph& g, AttentionBlock* b) {
 }  // namespace
 
 void RecordClsTail(const tflite::Model* model) {
-  g_cls_tail = {-1, -1, -1, -1};
+  g_cls_tail = {-1, -1, -1, -1, -1, -1, -1, -1};
   if (model->subgraphs()->size() != 1) return;
   const Graph g = {model, model->subgraphs()->Get(0)};
   using namespace tflite;
   const BuiltinOperator chain[] = {
-      BuiltinOperator_FULLY_CONNECTED, BuiltinOperator_FULLY_CONNECTED,
       BuiltinOperator_ADD, BuiltinOperator_MEAN,
       BuiltinOperator_SQUARED_DIFFERENCE, BuiltinOperator_MEAN,
       BuiltinOperator_ADD, BuiltinOperator_RSQRT, BuiltinOperator_MUL,
       BuiltinOperator_MUL, BuiltinOperator_MUL, BuiltinOperator_SUB,
       BuiltinOperator_ADD};
   constexpr int kChainSize = sizeof(chain) / sizeof(chain[0]);
-  for (int slice = kChainSize; slice < g.ops(); ++slice) {
-    if (!IsClsSlice(g, g.Op(slice))) continue;
-    const int first = slice - kChainSize;
-    bool matches = true;
-    for (int j = 0; j < kChainSize; ++j) {
-      const auto* op = g.Op(first + j);
-      if (!g.Is(op, chain[j]) || op->outputs()->size() != 1) {
-        matches = false;
-        break;
-      }
+  const auto private_chain = [&](int first, int end, int last_reader) {
+    for (int i = first; i < end; ++i) {
+      const auto* op = g.Op(i);
+      if (op->outputs()->size() != 1) return false;
       const int out = op->outputs()->Get(0);
-      if (g.IsGraphInputOrOutput(out) || g.T(out)->is_variable()) {
-        matches = false;
-        break;
-      }
-      // Every consumer of a partial tensor must be a subsequent op in the
-      // verified tail, or the row-zero slice for its final output.
-      for (int i = 0; i < g.ops(); ++i) {
-        if (i > first + j && i < slice) continue;
-        if (j == kChainSize - 1 && i == slice) continue;
-        const auto* inputs = g.Op(i)->inputs();
+      if (g.IsGraphInputOrOutput(out) || g.T(out)->is_variable()) return false;
+      for (int reader = 0; reader < g.ops(); ++reader) {
+        if (reader > i && reader < end) continue;
+        if (i == end - 1 && (reader == end || reader == last_reader)) continue;
+        const auto* inputs = g.Op(reader)->inputs();
         if (!inputs) continue;
         for (int input : *inputs) {
-          if (input == out) matches = false;
+          if (input == out) return false;
         }
       }
     }
-    if (!matches || !IsTokenFc(g, first, 125) ||
-        !IsTokenFc(g, first + 1, 125)) {
+    return true;
+  };
+  const auto norm_tail = [&](int first) {
+    for (int j = 0; j < kChainSize; ++j) {
+      if (!g.Is(g.Op(first + j), chain[j])) return false;
+    }
+    return true;
+  };
+  for (int slice = kChainSize + 2; slice < g.ops(); ++slice) {
+    if (!IsClsSlice(g, g.Op(slice))) continue;
+    const int first = slice - kChainSize - 2;
+    if (!IsTokenFc(g, first, 125) || !IsTokenFc(g, first + 1, 125) ||
+        !norm_tail(first + 2) || !private_chain(first, slice, slice)) {
       continue;
     }
     const auto* expand = g.Op(first);
@@ -282,7 +285,8 @@ void RecordClsTail(const tflite::Model* model) {
         g.OnlyReader(normalized, 0) != g.Op(slice) ||
         residual->inputs()->size() != 2 || !shape || shape->size() != 3 ||
         shape->Get(0) != 1 || shape->Get(1) != 125 || shape->Get(2) != 512 ||
-        g.T(x)->shape()->Get(2) != 512 ||
+        g.T(x)->shape()->size() != 3 || g.T(x)->shape()->Get(2) != 512 ||
+        g.T(projected)->shape()->size() != 3 ||
         g.T(projected)->shape()->Get(2) != 512) {
       continue;
     }
@@ -293,7 +297,48 @@ void RecordClsTail(const tflite::Model* model) {
         g.Readers(projected) != 1) {
       continue;
     }
-    g_cls_tail = {hidden, projected, residual->outputs()->Get(0), normalized};
+    g_cls_tail = {hidden, projected, residual->outputs()->Get(0), normalized,
+                  -1, -1, -1, -1};
+    // The FFN input also feeds its residual ADD. Those are the only two
+    // consumers of the preceding attention LayerNorm output.
+    if (first < kChainSize + 1 || g.Readers(x) != 2 ||
+        g.Op(first - 1)->outputs()->size() != 1 ||
+        g.Op(first - 1)->outputs()->Get(0) != x) {
+      return;
+    }
+    const int add = first - kChainSize;
+    if (!norm_tail(add) || !private_chain(add, first, first + 2)) return;
+    const auto* projection = g.Op(add - 1);
+    if (!IsTokenFc(g, add - 1, 125)) {
+      return;
+    }
+    const int output = projection->outputs()->Get(0);
+    const AttentionBlock* block = AttentionBlockOf(output);
+    const auto* add_op = g.Op(add);
+    if (!block || block->output != output || add_op->inputs()->size() != 2 ||
+        (g.OnlyReader(output, 0) != add_op &&
+         g.OnlyReader(output, 1) != add_op)) {
+      return;
+    }
+    const int skip = add_op->inputs()->Get(add_op->inputs()->Get(0) == output ? 1 : 0);
+    const auto token_matrix = [&](int tensor) {
+      const auto* t = g.T(tensor);
+      const auto* dims = t->shape();
+      if (!dims || t->type() != TensorType_INT8) return false;
+      const unsigned rank = dims->size();
+      return (rank == 2 || (rank == 3 && dims->Get(0) == 1)) &&
+             dims->Get(rank - 2) == 125 && dims->Get(rank - 1) == 512;
+    };
+    const int attention_residual = add_op->outputs()->Get(0);
+    if (!token_matrix(output) || !token_matrix(skip) ||
+        !token_matrix(attention_residual)) {
+      return;
+    }
+    g_cls_tail.attention_output = output;
+    g_cls_tail.attention_residual = attention_residual;
+    g_cls_tail.attention_normalized = x;
+    const int query = g.Producer(block->scores)->inputs()->Get(0);
+    if (OperandIsInterleaved(query)) g_cls_tail.attention_query = block->query;
     return;
   }
 }

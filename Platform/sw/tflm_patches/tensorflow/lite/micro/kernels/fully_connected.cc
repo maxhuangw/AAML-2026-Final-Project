@@ -122,7 +122,8 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
           // cannot affect the output (project/attention_fusion.h).
           const int output_index = node->outputs->data[0];
           if (aaml::AttentionOutputUnused(context, output_index)) break;
-          const bool cls_only = aaml::ClsOnlyFullyConnected(context, output_index);
+          const bool cls_only = aaml::ClsOnlyFullyConnected(context, output_index) ||
+                                aaml::AttentionClsOnly(context, output_index);
           if (cls_only || aaml::AttentionRowsEqual(context, output_index)) {
             const RuntimeShape in = tflite::micro::GetTensorShape(input);
             const RuntimeShape out = tflite::micro::GetTensorShape(output);
