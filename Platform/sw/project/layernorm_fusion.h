@@ -32,6 +32,9 @@
 // overlap badly, y is computed earlier and staged in a private buffer.
 namespace aaml {
 
+// True for the two FFN outputs that feed a matched token-zero-only tail.
+bool ClsOnlyFullyConnected(TfLiteContext* context, int output_tensor);
+
 TfLiteRegistration WrapLayerNormMean(const TfLiteRegistration& original);
 TfLiteRegistration WrapLayerNormSquaredDifference(
     const TfLiteRegistration& original);

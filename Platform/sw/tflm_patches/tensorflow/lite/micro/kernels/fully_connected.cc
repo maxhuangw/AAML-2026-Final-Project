@@ -24,6 +24,7 @@ limitations under the License.
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/micro_log.h"
 #include "attention_fusion.h"
+#include "layernorm_fusion.h"
 
 namespace tflite {
 namespace {
@@ -121,7 +122,8 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
           // cannot affect the output (project/attention_fusion.h).
           const int output_index = node->outputs->data[0];
           if (aaml::AttentionOutputUnused(context, output_index)) break;
-          if (aaml::AttentionRowsEqual(context, output_index)) {
+          const bool cls_only = aaml::ClsOnlyFullyConnected(context, output_index);
+          if (cls_only || aaml::AttentionRowsEqual(context, output_index)) {
             const RuntimeShape in = tflite::micro::GetTensorShape(input);
             const RuntimeShape out = tflite::micro::GetTensorShape(output);
             const int in_depth = in.Dims(in.DimensionsCount() - 1);
@@ -137,6 +139,7 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
                 tflite::micro::GetTensorShape(bias),
                 tflite::micro::GetOptionalTensorData<int32_t>(bias),
                 RuntimeShape(2, out_row), first);
+            if (cls_only) break;
             for (int at = out_depth; at < out.FlatSize(); at += out_depth) {
               std::memcpy(first + at, first, out_depth);
             }

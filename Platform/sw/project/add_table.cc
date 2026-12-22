@@ -279,6 +279,7 @@ void PrepareAddTable(TfLiteContext* context, TfLiteNode* node) {
 }
 
 bool AddTableByRows(TfLiteContext* context, TfLiteNode* node, int depth,
+                    bool first_row_only,
                     AddRowFn fn, void* arg) {
   Op op;
   if (depth <= 0 || depth > 512 || depth % 4 != 0 ||
@@ -286,7 +287,8 @@ bool AddTableByRows(TfLiteContext* context, TfLiteNode* node, int depth,
       op.n % depth != 0 || !WordAligned(op)) {
     return false;
   }
-  for (int r = 0; r * depth < op.n; ++r) {
+  const int rows = first_row_only ? 1 : op.n / depth;
+  for (int r = 0; r < rows; ++r) {
     const int at = r * depth;
     const int32_t sum = AddWords<true>(&op.s->t[0][0], op.x + at, op.y + at,
                                        op.o + at, depth);

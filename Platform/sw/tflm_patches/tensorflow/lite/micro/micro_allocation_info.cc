@@ -376,6 +376,7 @@ TfLiteStatus AllocationInfoBuilder::MarkAllocationLifetimes(
     }
     aaml::RecordAttentionBlocks(model_);
   }
+  aaml::RecordClsTail(model_);
   return kTfLiteOk;
 }
 

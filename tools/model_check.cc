@@ -165,6 +165,12 @@ int main(int argc, char** argv) {
     }
 
     long ln_bytes = 0, sm_bytes = 0;
+    // The final LayerNorm only produces token zero on the optimized path.
+    const bool cls_only = ref.ln.size() == kLayerNorms &&
+                          got.ln.size() == kLayerNorms &&
+                          ref.ln.back().size() == 125 * 512 &&
+                          got.ln.back().size() == 512;
+    if (cls_only) ref.ln.back().resize(512);
     const int bad_ln = Compare(ref.ln, got.ln, &ln_bytes);
     const int bad_sm = Compare(ref.sm, got.sm, &sm_bytes);
     const bool out_ok = got.out == ref.out;
@@ -176,7 +182,8 @@ int main(int argc, char** argv) {
            k, k < samples ? "public" : "random", aaml::LayerNormFusedChainCount(), bad_ln,
            ln_bytes, aaml::AttentionFusedChainCount(), bad_sm, sm_bytes,
            out_ok ? "same" : "DIFF");
-    failures += bad_ln + bad_sm + !out_ok + !counts_ok;
+    if (!cls_only) printf("case %d: expected final LayerNorm to write one token\n", k);
+    failures += bad_ln + bad_sm + !out_ok + !counts_ok + !cls_only;
   }
   printf("attention layers whose scores are not computed: %d\n",
          aaml::AttentionConstantChainCount());

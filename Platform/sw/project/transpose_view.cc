@@ -20,6 +20,7 @@ constexpr int kMaxBlocks = 32;
 AttentionBlock g_blocks[kMaxBlocks];
 int g_block_count = 0;
 bool g_enabled = true;
+ClsTail g_cls_tail = {-1, -1, -1, -1};
 
 struct Graph {
   const tflite::Model* model;
@@ -100,6 +101,65 @@ struct Graph {
   }
 };
 
+// The FFN preserves the first two dimensions and works independently on
+// each token. Match the ordinary builtin int8 FC, including its weights.
+bool IsTokenFc(const Graph& g, int op_index, int tokens) {
+  const auto* op = g.Op(op_index);
+  if (!g.Is(op, tflite::BuiltinOperator_FULLY_CONNECTED) ||
+      op->inputs()->size() != 3 || op->outputs()->size() != 1) {
+    return false;
+  }
+  const auto* options = op->builtin_options_as_FullyConnectedOptions();
+  if (!options || options->weights_format() !=
+                      tflite::FullyConnectedOptionsWeightsFormat_DEFAULT) {
+    return false;
+  }
+  const auto* input = g.T(op->inputs()->Get(0));
+  const auto* output = g.T(op->outputs()->Get(0));
+  const auto* weight = g.T(op->inputs()->Get(1));
+  const auto* x = input->shape();
+  const auto* y = output->shape();
+  const auto* w = weight->shape();
+  return input->type() == tflite::TensorType_INT8 &&
+         output->type() == tflite::TensorType_INT8 &&
+         weight->type() == tflite::TensorType_INT8 &&
+         x && x->size() == 3 && x->Get(0) == 1 && x->Get(1) == tokens &&
+         y && y->size() == 3 && y->Get(0) == 1 && y->Get(1) == tokens &&
+         w && w->size() == 2 && w->Get(1) == x->Get(2) &&
+         w->Get(0) == y->Get(2);
+}
+
+bool IsClsSlice(const Graph& g, const tflite::Operator* op) {
+  if (!g.Is(op, tflite::BuiltinOperator_STRIDED_SLICE) ||
+      op->inputs()->size() != 4 || op->outputs()->size() != 1) {
+    return false;
+  }
+  const auto* options = op->builtin_options_as_StridedSliceOptions();
+  if (!options || options->begin_mask() != 5 || options->end_mask() != 5 ||
+      options->shrink_axis_mask() != 2 || options->ellipsis_mask() != 0 ||
+      options->new_axis_mask() != 0) {
+    return false;
+  }
+  // Masks select the entire batch and channel axes and shrink the token axis.
+  // Check the constant begin, end and stride tensors emitted by this model.
+  const int32_t expected[3][3] = {{0, 0, 0}, {0, 1, 512}, {1, 1, 1}};
+  for (unsigned i = 0; i < 3; ++i) {
+    const auto* tensor = g.T(op->inputs()->Get(i + 1));
+    const auto* data = g.model->buffers()->Get(tensor->buffer())->data();
+    if (tensor->type() != tflite::TensorType_INT32 || tensor->is_variable() ||
+        !data || data->size() != sizeof(expected[i])) {
+      return false;
+    }
+    for (unsigned j = 0; j < 3; ++j) {
+      if (flatbuffers::ReadScalar<int32_t>(data->Data() + j * sizeof(int32_t)) !=
+          expected[i][j]) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 bool Feeds(const Graph& g, int tensor) {
   int n = 0;
   for (int i = 0; i < g.ops(); ++i) {
@@ -164,6 +224,81 @@ void FindOutputSide(const Graph& g, AttentionBlock* b) {
 }
 
 }  // namespace
+
+void RecordClsTail(const tflite::Model* model) {
+  g_cls_tail = {-1, -1, -1, -1};
+  if (model->subgraphs()->size() != 1) return;
+  const Graph g = {model, model->subgraphs()->Get(0)};
+  using namespace tflite;
+  const BuiltinOperator chain[] = {
+      BuiltinOperator_FULLY_CONNECTED, BuiltinOperator_FULLY_CONNECTED,
+      BuiltinOperator_ADD, BuiltinOperator_MEAN,
+      BuiltinOperator_SQUARED_DIFFERENCE, BuiltinOperator_MEAN,
+      BuiltinOperator_ADD, BuiltinOperator_RSQRT, BuiltinOperator_MUL,
+      BuiltinOperator_MUL, BuiltinOperator_MUL, BuiltinOperator_SUB,
+      BuiltinOperator_ADD};
+  constexpr int kChainSize = sizeof(chain) / sizeof(chain[0]);
+  for (int slice = kChainSize; slice < g.ops(); ++slice) {
+    if (!IsClsSlice(g, g.Op(slice))) continue;
+    const int first = slice - kChainSize;
+    bool matches = true;
+    for (int j = 0; j < kChainSize; ++j) {
+      const auto* op = g.Op(first + j);
+      if (!g.Is(op, chain[j]) || op->outputs()->size() != 1) {
+        matches = false;
+        break;
+      }
+      const int out = op->outputs()->Get(0);
+      if (g.IsGraphInputOrOutput(out) || g.T(out)->is_variable()) {
+        matches = false;
+        break;
+      }
+      // Every consumer of a partial tensor must be a subsequent op in the
+      // verified tail, or the row-zero slice for its final output.
+      for (int i = 0; i < g.ops(); ++i) {
+        if (i > first + j && i < slice) continue;
+        if (j == kChainSize - 1 && i == slice) continue;
+        const auto* inputs = g.Op(i)->inputs();
+        if (!inputs) continue;
+        for (int input : *inputs) {
+          if (input == out) matches = false;
+        }
+      }
+    }
+    if (!matches || !IsTokenFc(g, first, 125) ||
+        !IsTokenFc(g, first + 1, 125)) {
+      continue;
+    }
+    const auto* expand = g.Op(first);
+    const auto* project = g.Op(first + 1);
+    const auto* residual = g.Op(first + 2);
+    const int x = expand->inputs()->Get(0);
+    const int hidden = expand->outputs()->Get(0);
+    const int projected = project->outputs()->Get(0);
+    const int normalized = g.Op(slice - 1)->outputs()->Get(0);
+    const auto* shape = g.T(normalized)->shape();
+    if (g.OnlyReader(hidden, 0) != project ||
+        g.Op(slice)->inputs()->Get(0) != normalized ||
+        g.OnlyReader(normalized, 0) != g.Op(slice) ||
+        residual->inputs()->size() != 2 || !shape || shape->size() != 3 ||
+        shape->Get(0) != 1 || shape->Get(1) != 125 || shape->Get(2) != 512 ||
+        g.T(x)->shape()->Get(2) != 512 ||
+        g.T(projected)->shape()->Get(2) != 512) {
+      continue;
+    }
+    const int left = residual->inputs()->Get(0);
+    const int right = residual->inputs()->Get(1);
+    if (!((left == x && right == projected) ||
+          (left == projected && right == x)) ||
+        g.Readers(projected) != 1) {
+      continue;
+    }
+    g_cls_tail = {hidden, projected, residual->outputs()->Get(0), normalized};
+    return;
+  }
+}
+
+const ClsTail& GetClsTail() { return g_cls_tail; }
 
 void RecordAttentionBlocks(const tflite::Model* model) {
   if (model->subgraphs()->size() != 1) return;

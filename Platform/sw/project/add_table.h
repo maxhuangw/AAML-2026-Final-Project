@@ -31,13 +31,14 @@ TfLiteRegistration WrapTableAdd(const TfLiteRegistration& original);
 // of at its first inference.
 void PrepareAddTable(TfLiteContext* context, TfLiteNode* node);
 
-// The same ADD, also handing out each finished output row of `depth` bytes and
+// ADD for all rows (or only the first), handing out each row of `depth` bytes and
 // its sum while the row is still in the D-cache. Returns false, without having
 // written anything, unless both inputs have the output's shape, everything is
 // 4-byte aligned and depth is a multiple of 4 up to 512; run the node normally
 // then.
 typedef void (*AddRowFn)(void* arg, int row, const int8_t* data, int32_t sum);
 bool AddTableByRows(TfLiteContext* context, TfLiteNode* node, int depth,
+                    bool first_row_only,
                     AddRowFn fn, void* arg);
 
 // Host test hooks. Disabled: the original kernel runs.

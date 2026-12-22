@@ -68,6 +68,13 @@ void RecordAttentionBlocks(const tflite::Model* model);
 // The block that has `tensor` in one of the roles above, or nullptr.
 const AttentionBlock* AttentionBlockOf(int tensor);
 
+// Graph-verified FFN and LayerNorm whose only live token is token zero.
+struct ClsTail {
+  int expand, project, residual, normalized;
+};
+void RecordClsTail(const tflite::Model* model);
+const ClsTail& GetClsTail();
+
 // Host test hook. Disabled: a planned TRANSPOSE permutes its shared buffer
 // for real, and BATCH_MATMUL sees ordinary tensors.
 void SetTransposeViewsEnabled(bool enabled);

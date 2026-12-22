@@ -9,6 +9,7 @@
 #include "add_table.h"
 #include "npu_gemm.h"
 #include "requant_thresholds.h"
+#include "transpose_view.h"
 #include "tensorflow/lite/c/builtin_op_data.h"
 #include "tensorflow/lite/kernels/internal/common.h"
 #include "tensorflow/lite/kernels/internal/cppmath.h"
@@ -94,6 +95,8 @@ bool g_enabled = true;
 LayerNormTraceFn g_trace = nullptr;
 Chain g_chains[kMaxEntries / kRoles];
 int g_chain_count = 0;
+int g_cls_chain = -1;
+Chain g_cls_row;
 int g_cursor = 0;
 
 // State handed from one op of the running chain to the next.
@@ -763,6 +766,8 @@ bool MatchChain(TfLiteContext* context, int first, Chain* c) {
 void Resolve(TfLiteContext* context) {
   g_resolved = true;
   g_chain_count = 0;
+  g_cls_chain = -1;
+  const ClsTail& tail = GetClsTail();
   for (int i = 0; i < g_entry_count; ++i) {
     g_entries[i].chain = -1;
     g_entries[i].role = kNone;
@@ -785,6 +790,20 @@ void Resolve(TfLiteContext* context) {
     const int producer = ProducerOf(g_entries[c.entry[kMeanX]].in0);
     if (producer >= 0 && g_entries[producer].kind == kAdd) {
       g_entries[producer].feeds = k;
+      if (g_entries[producer].out == tail.residual &&
+          g_entries[c.entry[kAddOut]].out == tail.normalized &&
+          c.rows == 125 && c.depth == 512 && k < kMaxTableChains &&
+          producer + 1 == c.entry[kMeanX]) {
+        bool consecutive = true;
+        for (int role = 1; role < kRoles; ++role) {
+          consecutive &= c.entry[role] == c.entry[kMeanX] + role;
+        }
+        if (consecutive) {
+          g_cls_chain = k;
+          g_cls_row = c;
+          g_cls_row.rows = 1;
+        }
+      }
     }
   }
 }
@@ -909,12 +928,29 @@ void RunStats(TfLiteContext* context, const Chain& c, int chain) {
 bool RunAddWithStats(TfLiteContext* context, TfLiteNode* node, int chain) {
   const Chain& c = g_chains[chain];
   const Stats stats(context, c, chain);
-  return AddTableByRows(
-      context, node, c.depth,
-      [](void* arg, int r, const int8_t* row, int32_t sum) {
-        static_cast<const Stats*>(arg)->Row(r, row, sum);
-      },
-      const_cast<Stats*>(&stats));
+  const bool cls_only = chain == g_cls_chain;
+  const auto record_stats = [](void* arg, int r, const int8_t* row, int32_t sum) {
+    static_cast<const Stats*>(arg)->Row(r, row, sum);
+  };
+  if (AddTableByRows(context, node, c.depth, cls_only, record_stats,
+                     const_cast<Stats*>(&stats))) {
+    return true;
+  }
+  if (!cls_only) return false;
+  // The graph check proved this residual is a same-shape int8 ADD. If the
+  // table path cannot run, use the original arithmetic on the live row.
+  const auto params =
+      AddParams(static_cast<const tflite::OpDataAdd*>(node->user_data));
+  const int8_t* x = Eval(context, node->inputs->data[0])->data.int8;
+  const int8_t* y = Eval(context, node->inputs->data[1])->data.int8;
+  int8_t* out = Eval(context, node->outputs->data[0])->data.int8;
+  int32_t sum = 0;
+  for (int i = 0; i < c.depth; ++i) {
+    out[i] = Add(x[i], y[i], params);
+    sum += out[i];
+  }
+  stats.Row(0, out, sum);
+  return true;
 }
 
 // RSQRT of v2. False when the original kernel must run: no table set, or a
@@ -1195,7 +1231,8 @@ TfLiteStatus Invoke(Kind kind, TfLiteContext* context, TfLiteNode* node) {
     }
     return status;
   }
-  const Chain& c = g_chains[e->chain];
+  const bool cls_only = e->chain == g_cls_chain;
+  const Chain& c = cls_only ? g_cls_row : g_chains[e->chain];
   // Each role must follow the previous one of the same chain.
   const bool starts = e->role == kMeanX;
   if (!starts && (g_active_chain != e->chain || g_stage != e->role - 1)) {
@@ -1216,6 +1253,7 @@ TfLiteStatus Invoke(Kind kind, TfLiteContext* context, TfLiteNode* node) {
     }
     case kRsqrtV2:
       if (RunRsqrt(context, c, e->chain)) return kTfLiteOk;
+      if (cls_only) return kTfLiteError;
       return g_original[kind].invoke(context, node);
     case kMulGamma:
       g_deferred = CanDefer(context, c, e->chain);
@@ -1385,6 +1423,16 @@ long LayerNormTableCheck(long* entries) {
   }
   if (entries != nullptr) *entries = n;
   return bad;
+}
+
+bool ClsOnlyFullyConnected(TfLiteContext* context, int output_tensor) {
+  const ClsTail& tail = GetClsTail();
+  if (!g_enabled || output_tensor < 0 ||
+      (output_tensor != tail.expand && output_tensor != tail.project)) {
+    return false;
+  }
+  if (!g_resolved) Resolve(context);
+  return g_cls_chain >= 0;
 }
 
 void SetLayerNormFusionEnabled(bool enabled) {
