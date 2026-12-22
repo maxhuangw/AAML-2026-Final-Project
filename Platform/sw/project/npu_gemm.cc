@@ -90,9 +90,47 @@ inline void Transpose4x4(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
   *d3 = (t1 >> 16) | (t3 & 0xffff0000u);
 }
 
+// BERT V is interleaved across eight heads. The NPU needs one padded
+// 128-byte row per channel, with the 125 tokens contiguous in each row.
+constexpr int kValueTokens = 125;
+constexpr int kValueChannels = 64;
+constexpr int kValueInputStride = 8 * kValueChannels;
+constexpr int kValuePackedStride = (kValueTokens + 3) & ~3;
+
+void PackValueHead(const int8_t* src, int8_t* dst) {
+  constexpr int kFullTokens = kValueTokens & ~3;
+  constexpr int kInputWords = kValueInputStride / sizeof(Word);
+  constexpr int kPackedWords = kValuePackedStride / sizeof(Word);
+  const auto* input = reinterpret_cast<const Word*>(src);
+  auto* output = reinterpret_cast<Word*>(dst);
+  for (int depth = 0; depth < kFullTokens; depth += 4) {
+    const Word* in = input + depth * kInputWords;
+    for (int col = 0; col < kValueChannels; col += 4, ++in) {
+      Word* out = output + col * kPackedWords + depth / sizeof(Word);
+      Transpose4x4(in[0], in[kInputWords], in[2 * kInputWords],
+                   in[3 * kInputWords], out, out + kPackedWords,
+                   out + 2 * kPackedWords, out + 3 * kPackedWords);
+    }
+  }
+
+  // Token 124 is the only byte in the last word of each packed row.
+  // The unsigned byte load supplies all three zero padding bytes.
+  const auto* tail =
+      reinterpret_cast<const uint8_t*>(src + kFullTokens * kValueInputStride);
+  for (int col = 0; col < kValueChannels; ++col) {
+    output[col * kPackedWords + kFullTokens / sizeof(Word)] = tail[col];
+  }
+}
+
 // Combine the RHS transpose and DMA padding in a single pass.
 void PackTransposedRows(const int8_t* src, int cols, int k, int src_stride,
                         int dst_stride, int8_t* dst) {
+  if (cols == kValueChannels && k == kValueTokens &&
+      src_stride == kValueInputStride && dst_stride == kValuePackedStride &&
+      (reinterpret_cast<uintptr_t>(src) & 3u) == 0) {
+    PackValueHead(src, dst);
+    return;
+  }
   int col = 0;
   // Word path: whole 4x4 blocks; the last partial block of depths reads
   // zeros for the missing rows, which is the DMA padding.
